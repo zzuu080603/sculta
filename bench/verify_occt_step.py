@@ -5,7 +5,9 @@ Usage:
     # Run the full 18-part analytic CAD suite + XCAF colored assembly + 3 live OCCT B-Rep edits:
     uv run --python 3.12 --with cadquery-ocp python bench/verify_occt_step.py --suite
 
-    # Validate one or more existing .step files:
+    # Validate one or more existing .step files (BRepCheck + non-empty, positive
+    # volume/area and millimetre-unit checks; no per-case surface/volume/bbox
+    # expectations, since those live in SUITE_CASES):
     uv run --python 3.12 --with cadquery-ocp python bench/verify_occt_step.py part1.step part2.step
 """
 
@@ -373,7 +375,13 @@ def inspect_step(path: Path, case: SuiteCase | None = None) -> bool:
                     errors.extend(st_list if st_list else [f"{lbl}[{idx}]:invalid"])
 
     step_text = path.read_text(encoding="utf-8", errors="ignore")
-    step_bsplines = step_text.count("B_SPLINE_CURVE")
+    # Both entity kinds matter. forbid_bspline exists to prove the exporter emits
+    # analytic surfaces only, and a B_SPLINE_SURFACE is exactly as much of a
+    # violation as a B_SPLINE_CURVE -- counting only curves let a spline surface
+    # through untouched.
+    step_bspline_curves = step_text.count("B_SPLINE_CURVE")
+    step_bspline_surfaces = step_text.count("B_SPLINE_SURFACE")
+    step_bsplines = step_bspline_curves + step_bspline_surfaces
 
     if case is not None:
         for surf_name, min_count in case.expected_surfaces.items():
@@ -391,7 +399,32 @@ def inspect_step(path: Path, case: SuiteCase | None = None) -> bool:
                 if abs(got_s - exp_s) > 0.05:
                     errors.append(f"bbox axis {ax_i}: got {got_s:.4f}, expected {exp_s:.4f}")
         if case.forbid_bspline and step_bsplines > 0:
-            errors.append(f"expected 0 STEP B_SPLINE_CURVE entities, found {step_bsplines}")
+            errors.append(
+                f"expected 0 STEP B_SPLINE entities, found {step_bspline_curves} "
+                f"B_SPLINE_CURVE and {step_bspline_surfaces} B_SPLINE_SURFACE"
+            )
+    else:
+        # File mode used to run BRepCheck and nothing else, so it accepted an
+        # empty solid, a zero-volume solid, and a file whose units were metres
+        # even though every dimension printed below is millimetres. These are the
+        # baseline checks that make standalone verification meaningful.
+        if not solids:
+            errors.append("STEP file contains no solids")
+        if not faces:
+            errors.append("STEP file contains no faces")
+        if vol <= 0.0:
+            errors.append(f"expected positive volume, got {vol:.6f}")
+        if area <= 0.0:
+            errors.append(f"expected positive surface area, got {area:.6f}")
+        if "SI_UNIT(.MILLI.,.METRE.)" not in step_text:
+            errors.append(
+                "STEP file does not declare SI_UNIT(.MILLI.,.METRE.); dimensions "
+                "reported below are only meaningful in millimetres"
+            )
+        if "SI_UNIT($,.METRE.)" in step_text:
+            errors.append(
+                "STEP file declares SI_UNIT($,.METRE.) (metres); expected millimetres"
+            )
 
     passed = valid and not errors
     tag = "PASS (OCCT BRepCheck=VALID)" if passed else f"FAIL ({len(errors)} issues)"
@@ -405,7 +438,10 @@ def inspect_step(path: Path, case: SuiteCase | None = None) -> bool:
         f"size=[{size_xyz[0]:.2f},{size_xyz[1]:.2f},{size_xyz[2]:.2f}]"
     )
     print(f"  surfaces={surf_counts}  cyl_radii={sorted(cyl_radii)}  cones={cone_info}")
-    print(f"  step_curves={curve_counts}  step_bsplines={step_bsplines}")
+    print(
+        f"  step_curves={curve_counts}  step_bsplines={step_bsplines} "
+        f"(curve={step_bspline_curves}, surface={step_bspline_surfaces})"
+    )
     if errors:
         print(f"  ERRORS (first 12): {errors[:12]}")
     return passed
@@ -498,11 +534,26 @@ steel_pin = cyl(5.8, 22, segs=32)
 
     expected_names = {"base_plate", "brass_collar", "steel_pin"}
     found_names = expected_names.intersection(set(names))
-    ok = valid and len(solids) == 3 and found_names == expected_names and len(colors) >= 3
+    # `len(colors) >= 3` accepted any three distinct colours. The script above
+    # specifies three exact sRGB triples, so a regression that swapped the palette
+    # -- or emitted three greys -- still passed. Compare the actual values.
+    expected_colors = {(0.24, 0.34, 0.48), (0.86, 0.67, 0.25), (0.82, 0.22, 0.24)}
+    found_colors = expected_colors.intersection(set(colors))
+    ok = (
+        valid
+        and len(solids) == 3
+        and found_names == expected_names
+        and found_colors == expected_colors
+    )
     print(
         f"  colored_assembly.step: {'PASS' if ok else 'FAIL'} "
         f"(solids={len(solids)}, names={sorted(found_names)}, xcaf_colors={colors})"
     )
+    if found_colors != expected_colors:
+        print(
+            f"  MISSING COLORS: expected {sorted(expected_colors)}, "
+            f"got {sorted(set(colors))}"
+        )
     return ok
 
 
@@ -578,6 +629,7 @@ def run_downstream_occt_edits(sample_dir: Path) -> bool:
             n_bot += 1
     mk_e.Build()
     enc_ok = mk_e.IsDone() and n_bot > 0
+    torus_c = 0
     if enc_ok:
         enc_filleted = mk_e.Shape()
         enc_ok = BRepCheck_Analyzer(enc_filleted, True).IsValid()
@@ -586,6 +638,12 @@ def run_downstream_occt_edits(sample_dir: Path) -> bool:
             for f in collect_unique(enc_filleted, TopAbs_FACE)
             if BRepAdaptor_Surface(TopoDS.Face(f), True).GetType() == GeomAbs_Torus
         )
+        # torus_c used to be printed and then dropped, so the step reported PASS
+        # even when the fillet produced no analytic torus corners at all -- which
+        # is the entire property this step exists to check. Step 1 already gates
+        # on an exact torus count; here the count depends on how OCCT splits the
+        # 8-segment corner bevels, so require the property rather than a number.
+        enc_ok = enc_ok and torus_c > 0
         print(
             f"  [3] beveled_enclosure BRepFilletAPI_MakeFillet(r=0.8): "
             f"{'PASS' if enc_ok else 'FAIL'} (bot_edges={n_bot}, torus_corners={torus_c})"
@@ -612,6 +670,13 @@ def resolve_sculta_bin(explicit: str | None) -> Path:
             return cand
     on_path = shutil.which("sculta")
     if on_path:
+        # A PATH hit is not necessarily this checkout's build, and the whole point
+        # of the suite is to verify what this tree exports. Say so loudly.
+        print(
+            f"WARNING: no target/{{release,debug}}/sculta under {repo_root}; "
+            f"falling back to PATH binary {on_path}, which may be a different build.",
+            file=sys.stderr,
+        )
         return Path(on_path)
     raise FileNotFoundError("Could not locate sculta binary; build with `cargo build --release` or pass --sculta")
 

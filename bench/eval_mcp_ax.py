@@ -573,6 +573,8 @@ def run_task_trial(
     self_test: bool = False,
     max_turns: int = 8,
     include_bailout_bash: bool = True,
+    execute_bash: bool = False,
+    allow_shell_bash: bool = False,
     send_vision_images: bool = False,
 ) -> AxTrialResult:
     t0 = time.perf_counter()
@@ -646,14 +648,64 @@ def run_task_trial(
                         if fn_name == "bash":
                             bailout_calls += 1
                             cmd_str = str(fn_args.get("command") or "")
-                            p = subprocess.run(
-                                cmd_str,
-                                shell=True,
-                                cwd=str(wd),
-                                capture_output=True,
-                                text=True,
-                                timeout=30,
-                            )
+                            # The metric only needs the bailout to be *counted*.
+                            # Executing whatever the model emitted with shell=True
+                            # on the operator's machine, with nothing but a temp
+                            # cwd as containment, turned a measurement harness into
+                            # arbitrary remote code execution. Execution is now
+                            # opt-in, and even then goes through shlex.split unless
+                            # --allow-shell-bash is passed explicitly.
+                            if not execute_bash:
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": tc["id"],
+                                        "content": (
+                                            "[bash disabled] This run records fallback-tool "
+                                            "usage only; the command was not executed. "
+                                            "Re-run with --execute-bash to allow it."
+                                        ),
+                                    }
+                                )
+                                continue
+                            try:
+                                argv = shlex.split(cmd_str)
+                            except ValueError as exc:
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": tc["id"],
+                                        "content": f"ERR: could not parse command: {exc}",
+                                    }
+                                )
+                                continue
+                            if not argv:
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": tc["id"],
+                                        "content": "ERR: empty command",
+                                    }
+                                )
+                                continue
+                            try:
+                                p = subprocess.run(
+                                    cmd_str if allow_shell_bash else argv,
+                                    shell=allow_shell_bash,
+                                    cwd=str(wd),
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=30,
+                                )
+                            except subprocess.TimeoutExpired:
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": tc["id"],
+                                        "content": "[exit=124]\ncommand timed out after 30s",
+                                    }
+                                )
+                                continue
                             out = (p.stdout + ("\n" + p.stderr if p.stderr else "")).strip()
                             messages.append(
                                 {
@@ -811,6 +863,16 @@ def main() -> int:
     ap.add_argument("--tasks", default=None, help="Comma-separated subset of task IDs to run")
     ap.add_argument("--max-turns", type=int, default=8, help="Max LLM turns per task")
     ap.add_argument("--no-bailout-probe", action="store_true", help="Disable fallback bash tool probe")
+    ap.add_argument(
+        "--execute-bash",
+        action="store_true",
+        help="Actually run commands the model emits through the fallback bash tool (default: count the bailout only, do not execute)",
+    )
+    ap.add_argument(
+        "--allow-shell-bash",
+        action="store_true",
+        help="With --execute-bash, pass the command to a shell instead of shlex.split (needed for pipes/redirections; the model then controls shell syntax)",
+    )
     ap.add_argument("--vision", action="store_true", help="Forward inline PNGs as image_url blocks to vision models")
     ap.add_argument("--out", default=str(DEFAULT_OUT), help="Output JSONL path")
     args = ap.parse_args()
@@ -853,6 +915,8 @@ def main() -> int:
                 self_test=args.self_test,
                 max_turns=args.max_turns,
                 include_bailout_bash=not args.no_bailout_probe,
+                execute_bash=args.execute_bash,
+                allow_shell_bash=args.allow_shell_bash,
                 send_vision_images=args.vision,
             )
             all_results.append(res)
