@@ -231,11 +231,34 @@ def run_live_tests(
                 if verbose:
                     print(tb)
 
-    ok = (failed == 0) and (allow_unbuilt or skipped == 0)
+    # A run that executed nothing must never report success. `--filter` matching
+    # zero tests used to fall through with failed=0, skipped=0 and exit 0, so a
+    # typo'd filter in CI looked like a green suite. Likewise --allow-unbuilt is
+    # meant to tolerate *some* unbuilt artifacts, not to let a run where every
+    # single test skipped pass.
+    if not selected:
+        return {
+            "mode": "live",
+            "ok": False,
+            "allow_unbuilt": allow_unbuilt,
+            "error": "no tests selected",
+            "summary": {
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "skipped_not_built": 0,
+            },
+            "results": [],
+        }
+
+    ok = (failed == 0) and (allow_unbuilt or skipped == 0) and passed > 0
     return {
         "mode": "live",
         "ok": ok,
         "allow_unbuilt": allow_unbuilt,
+        "error": None if ok else (
+            "no test actually passed (all skipped or failed)" if passed == 0 else None
+        ),
         "summary": {
             "total": len(selected),
             "passed": passed,
@@ -249,10 +272,10 @@ def run_live_tests(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run sculta-print 4-tier opaque-box E2E test suite.")
     parser.add_argument("--tier", choices=("1", "2", "3", "4", "all"), default="all", help="Select tier to run")
-    parser.add_argument("--dry-run", action="store_true", help="Validate suite counts, fixtures, and zero-bloat isolation without running live tests")
-    parser.add_argument("--allow-unbuilt", action="store_true", help="Exit 0 even if unbuilt artifacts cause SKIP_NOT_BUILT")
+    parser.add_argument("--dry-run", action="store_true", help="Validate suite counts, fixtures, and zero-bloat isolation without running live tests (requires the sculta binary to be built)")
+    parser.add_argument("--allow-unbuilt", action="store_true", help="Exit 0 even if unbuilt artifacts cause SKIP_NOT_BUILT (still fails if nothing passed at all)")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
-    parser.add_argument("--filter", default="", help="Substring filter on test id, feature_id, or title")
+    parser.add_argument("--filter", default="", help="Substring filter on test id, feature_id, or title; selecting zero tests is an error, not a pass")
     parser.add_argument("--verbose", action="store_true", help="Verbose per-test output")
     args = parser.parse_args(argv)
 
@@ -300,6 +323,13 @@ def main(argv: list[str] | None = None) -> int:
             f"E2E {'PASS' if report['ok'] else 'INCOMPLETE/FAIL'}: "
             f"total={s['total']} passed={s['passed']} failed={s['failed']} skipped_not_built={s['skipped_not_built']}"
         )
+        if report.get("error"):
+            print(f"  ERROR: {report['error']}")
+            if s["total"] == 0 and args.filter:
+                print(
+                    f"  --filter {args.filter!r} matched no test id, feature_id or title "
+                    f"among {len(all_tests)} discovered tests."
+                )
     return 0 if report["ok"] else 1
 
 

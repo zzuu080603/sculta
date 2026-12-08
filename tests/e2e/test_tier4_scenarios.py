@@ -366,11 +366,16 @@ def t4_06() -> None:
         "bed_adhesion",
         "clearance",
     )
-    masses_by_mat: dict[str, float] = {}
+    masses_by_pair: dict[tuple[str, str], float] = {}
     for p in printers:
         pid, ptech = p["id"], p["tech"]
-        expected_tech = "msla" if h.EXPECTED_PRINTER_TECH[pid] == "sla" else h.EXPECTED_PRINTER_TECH[pid]
-        assert ptech == expected_tech, f"{pid}: tech={ptech!r}, expected={expected_tech!r}"
+        # Straight comparison. EXPECTED_PRINTER_TECH now records "msla" (the value
+        # the binary actually reports, per t3_13); the old
+        # `"msla" if expected == "sla" else expected` existed only to paper over
+        # the table saying "sla", so the table could never fail the assertion.
+        assert ptech == h.EXPECTED_PRINTER_TECH[pid], (
+            f"{pid}: tech={ptech!r}, expected={h.EXPECTED_PRINTER_TECH[pid]!r}"
+        )
         for m in materials:
             if m["tech"] != ptech:
                 continue
@@ -392,9 +397,27 @@ def t4_06() -> None:
             )
             mass = rep["stats"]["part_mass_g"]
             assert mass > 0.0
-            masses_by_mat[mid] = round(mass, 4)
-    assert len(masses_by_mat) == 9 and len(set(masses_by_mat.values())) == 9, (
-        f"Expected 9 distinct masses: {masses_by_mat}"
+            masses_by_pair[(pid, mid)] = round(mass, 4)
+
+    # The old loop did masses_by_mat[mid] = round(mass, 4), keeping only the last
+    # printer that happened to use each material and discarding the rest, so
+    # "9 distinct masses" could not notice a printer reporting a wrong mass.
+    # Every (printer, material) pair is recorded now, and printers that share a
+    # material but disagree on the mass fail explicitly.
+    masses_by_mat: dict[str, set[float]] = {}
+    for (_pid, mid), mass in masses_by_pair.items():
+        masses_by_mat.setdefault(mid, set()).add(mass)
+
+    assert len(masses_by_mat) == 9, (
+        f"Expected 9 materials exercised, got {sorted(masses_by_mat)}"
+    )
+    inconsistent = {mid: sorted(v) for mid, v in masses_by_mat.items() if len(v) > 1}
+    assert not inconsistent, (
+        f"Printers sharing a material reported different part masses: {inconsistent}"
+    )
+    assert len({next(iter(v)) for v in masses_by_mat.values()}) == 9, (
+        "Expected 9 distinct masses, got "
+        f"{ {mid: sorted(v) for mid, v in masses_by_mat.items()} }"
     )
 
 
@@ -620,7 +643,16 @@ def t4_12() -> None:
     )
     h.assert_check_clean(sls_rep, "SLS batch on Fuse 1+")
     assert sls_rep["checks"]["bridges"] == "pass" and sls_rep["stats"]["bridge_face_count"] > 0
-    assert (sls_rep["stats"]["min_part_clearance_mm"] or 0.0) >= 0.50
+    # `or 0.0` turned a missing clearance metric into 0.0 mm, which then failed
+    # for the wrong reason -- and if the threshold were ever a `<=` comparison the
+    # same coercion would silently pass. Require the metric to be present.
+    min_clearance = sls_rep["stats"]["min_part_clearance_mm"]
+    assert min_clearance is not None, (
+        f"SLS batch report carries no min_part_clearance_mm: {sls_rep['stats']}"
+    )
+    assert min_clearance >= 0.50, (
+        f"Expected min part clearance >= 0.50 mm, got {min_clearance}"
+    )
     with h.temp_dir() as td:
         sls_3mf = pathlib.Path(td) / "sls_batch.3mf"
         _, exp = h.run_sculta_print_json(

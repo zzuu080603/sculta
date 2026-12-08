@@ -715,10 +715,17 @@ def t2_10_5() -> None:
         empty_db = pathlib.Path(td) / "empty.sqlite"
         sqlite3.connect(str(empty_db)).close()
         q_empty = _run_query_rag_raw("Bambu Lab MQTT", top_k=3, db_path=empty_db)
-        if q_empty.returncode == 0:
-            assert json.loads(q_empty.stdout).get("results") == [], (
-                f"Expected no hits on empty SQLite DB, got: {q_empty.stdout}"
-            )
+        # Unconditional, matching the zero-row case 20 lines below. The old
+        # `if q_empty.returncode == 0:` gate meant that if query_rag crashed on a
+        # schema-less database -- which is exactly what an empty file is -- the
+        # whole assertion was skipped and the test passed without proving that
+        # --db selects the supplied database.
+        assert q_empty.returncode == 0, (
+            f"query_rag failed on a schema-less SQLite file: {q_empty.stderr}"
+        )
+        assert json.loads(q_empty.stdout).get("results") == [], (
+            f"Expected no hits on empty SQLite DB, got: {q_empty.stdout}"
+        )
 
         zero_db = pathlib.Path(td) / "zero_rows.sqlite"
         shutil.copy2(tmp_db, zero_db)
@@ -1164,7 +1171,14 @@ def t2_16_5() -> None:
 @h.test_case(id="T2-17-1", tier=2, feature_id="#17", title="Unwritable --heatmap /nonexistent/dir/out.png exits non-zero", requires=("sculta_print",))
 def t2_17_1() -> None:
     proc = h.run_sculta_print(["check", str(h.FIXTURES_DIR / "box_meters.sculta"), "--heatmap", "/nonexistent_e2e_dir_12345/sub/out.png"])
-    assert proc.returncode != 0
+    # > 0, not != 0: a negative returncode means the process was killed by a
+    # signal, which is a crash rather than the intended "rejected the bad path"
+    # behaviour. t2_17_2 already asserts > 0 for the same reason.
+    assert proc.returncode > 0, (
+        f"Expected a clean non-zero exit for an unwritable --heatmap path, "
+        f"got rc={proc.returncode} (negative means killed by signal):\n{proc.stderr}"
+    )
+    assert "panicked at" not in proc.stderr.lower(), f"Rust panic on unwritable heatmap path:\n{proc.stderr}"
 
 
 @h.test_case(id="T2-17-2", tier=2, feature_id="#17", title="Empty or non-manifold STL fails gracefully", requires=("sculta_print",))

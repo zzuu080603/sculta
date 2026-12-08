@@ -712,7 +712,12 @@ def t1_14_4() -> None:
     _, data = h.run_sculta_print_json(["profiles", "--tech", "sla"])
     printers = h.extract_printers(data)
     assert len(printers) == 3, f"Expected 3 SLA printers, got {len(printers)}"
-    assert all(h.printer_tech_of(p) in ("sla", "msla") for p in printers)
+    # The `--tech sla` selector is an alias; the reported technology is "msla"
+    # (t3_13 asserts the same). Accepting both made the assertion unable to fail.
+    assert all(h.printer_tech_of(p) == "msla" for p in printers), (
+        f"Expected technology 'msla' for every --tech sla printer, got "
+        f"{[(h.printer_id_of(p), h.printer_tech_of(p)) for p in printers]}"
+    )
 
 
 @h.test_case(id="T1-14-5", tier=1, feature_id="#14", title="profiles --tech sls returns 1 SLS printer", requires=("sculta_print",))
@@ -810,7 +815,15 @@ def t1_17_1() -> None:
     with h.temp_dir() as td:
         out = pathlib.Path(td) / "heatmap.png"
         proc = h.run_sculta_print(["check", str(h.FIXTURES_DIR / "overhang_cone.sculta"), "--heatmap", str(out), "--json"])
-        assert proc.returncode == 0 or out.is_file()
+        # out.is_file() is required by inspect_png() on the next line, so the
+        # `or out.is_file()` half of the old assertion could never rescue a
+        # non-zero exit -- it only made the returncode check dead code and let a
+        # failing command pass as long as it wrote *something*.
+        assert proc.returncode == 0, (
+            f"check --heatmap failed on overhang_cone (rc={proc.returncode}): "
+            f"{proc.stdout}\n{proc.stderr}"
+        )
+        assert out.is_file(), f"check --heatmap did not create {out}"
         info = h.inspect_png(out)
         assert info["idat_bytes"] > 0
         assert info["width"] >= 128 and info["distinct_colors_sampled"] >= 2
@@ -1043,32 +1056,20 @@ def t1_20_4() -> None:
 
         if isinstance(parsed_clean, dict):
             h.assert_check_clean(parsed_clean, "MCP print_check box_meters")
+            # Mandatory now. The old `if sz is not None:` fell through to a
+            # "does the blob mention at least two of these words" check, so a
+            # response that dropped its bbox entirely -- or nested it in an array,
+            # which extract_bbox_size_mm could not see before it learned to
+            # recurse into lists -- still passed the 20/30/40 mm assertion.
             sz = h.extract_bbox_size_mm(parsed_clean)
-            if sz is not None:
-                assert all(abs(a - b) < 0.5 for a, b in zip(sorted(sz), [20.0, 30.0, 40.0])), (
-                    f"Unexpected MCP print_check bbox size: {sz}"
-                )
-            else:
-                blob = json.dumps(parsed_clean).lower()
-                dfm_markers = (
-                    "watertight",
-                    "manifold",
-                    "overhang",
-                    "wall",
-                    "island",
-                    "bbox",
-                    "size",
-                    "volume",
-                    "triangle",
-                    "passed",
-                    "printable",
-                    "checks",
-                    "issues",
-                    "warnings",
-                )
-                assert sum(1 for m in dfm_markers if m in blob) >= 2, (
-                    f"MCP print_check JSON lacks geometry/DFM semantic content: {text[:500]}"
-                )
+            assert sz is not None, (
+                "MCP print_check JSON carries no bounding box (looked for "
+                "size_mm/size/extents_mm/dimensions_mm or bbox_min+bbox_max, "
+                f"including inside arrays): {text[:800]}"
+            )
+            assert all(abs(a - b) < 0.5 for a, b in zip(sorted(sz), [20.0, 30.0, 40.0])), (
+                f"Unexpected MCP print_check bbox size: {sz}"
+            )
         else:
             low = text.lower()
             geom_hits = sum(

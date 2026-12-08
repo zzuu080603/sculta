@@ -68,9 +68,9 @@ EXPECTED_PRINTER_TECH: dict[str, str] = {
     "voron_24_350": "fdm",
     "creality_k1c": "fdm",
     "creality_k2_plus": "fdm",
-    "elegoo_mars_5_ultra": "sla",
-    "elegoo_saturn_4_ultra": "sla",
-    "formlabs_form_4": "sla",
+    "elegoo_mars_5_ultra": "msla",
+    "elegoo_saturn_4_ultra": "msla",
+    "formlabs_form_4": "msla",
     "formlabs_fuse_1p": "sls",
 }
 
