@@ -105,10 +105,16 @@ class StdlibDraft202012Validator:
         return True
 
     def _validate(self, val: Any, schema: dict[str, Any], path: str, errors: list[str]) -> None:
-        if "const" in schema and val != schema["const"]:
+        # Type-aware equality for const/enum. Plain != / in makes True == 1 and
+        # False == 0, so a boolean instance satisfied {"const": 1} and {"enum": [1]}
+        # (and vice versa). _canonical_value already distinguishes bool from int
+        # for uniqueItems; use it here too.
+        if "const" in schema and self._canonical_value(val) != self._canonical_value(schema["const"]):
             errors.append(f"{path}: value does not equal const {schema['const']!r}")
 
-        if "enum" in schema and val not in schema["enum"]:
+        if "enum" in schema and not any(
+            self._canonical_value(val) == self._canonical_value(opt) for opt in schema["enum"]
+        ):
             errors.append(f"{path}: value {val!r} not in enum {schema['enum']!r}")
 
         if "type" in schema:
@@ -348,6 +354,15 @@ def run_validation(
                 for i, u in enumerate(tf.get("official_kb_urls", [])):
                     urls_to_check.append((f"official_kb_urls[{i}]", u))
                 for i, fc in enumerate(tf.get("example_fault_codes", [])):
+                    # A schema violation here is already recorded by validate_record
+                    # above, but a non-dict entry used to raise AttributeError and
+                    # abort the whole run instead of reporting the bad record.
+                    if not isinstance(fc, dict):
+                        stage2_errs.append(
+                            f"{cpath.name}:{lineno} ({rid}): example_fault_codes[{i}] is "
+                            f"{type(fc).__name__}, expected object"
+                        )
+                        continue
                     urls_to_check.append((f"example_fault_codes[{i}].kb_url", fc.get("kb_url")))
             elif domain_key == "papers":
                 urls_to_check.append(("url", rec.get("url")))
@@ -369,6 +384,7 @@ def run_validation(
     # Stage 3: Secret & API-Key Scan Across research/
     # ------------------------------------------------------------------
     secret_hits: list[str] = []
+    unreadable_files: list[str] = []
     scanned_files = 0
     for fpath in sorted(RESEARCH_DIR.rglob("*")):
         if not fpath.is_file():
@@ -381,7 +397,11 @@ def run_validation(
         try:
             text = fpath.read_text(encoding="utf-8", errors="ignore")
         except Exception as exc:  # noqa: BLE001
-            secret_hits.append(f"{fpath.relative_to(REPO_ROOT)}: unreadable ({exc})")
+            # An unreadable file is a scan-coverage gap, not a leaked secret.
+            # Folding it into secret_hits made "stage3_secrets" report a finding
+            # that no rule matched, and hid the fact that the file was never
+            # actually scanned.
+            unreadable_files.append(f"{fpath.relative_to(REPO_ROOT)}: {exc}")
             continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             for rule_name, pat in SECRET_RULES:
@@ -389,7 +409,15 @@ def run_validation(
                     # Report ONLY path, line number, and rule name — never matched text!
                     secret_hits.append(f"{fpath.relative_to(REPO_ROOT)}:{lineno} matched {rule_name}")
 
-    record_check("stage3_secrets", len(secret_hits) == 0, {"scanned_files": scanned_files, "hits": secret_hits})
+    record_check(
+        "stage3_secrets",
+        len(secret_hits) == 0,
+        {
+            "scanned_files": scanned_files,
+            "hits": secret_hits,
+            "unreadable_not_scanned": unreadable_files,
+        },
+    )
 
     # ------------------------------------------------------------------
     # Stage 4: RAG SQLite DB, Manifest, Chunk Schema, Bloat & Isolation
@@ -409,7 +437,14 @@ def run_validation(
             if h_main != s1["db_sha256"]:
                 stage4_errs.append(f"Non-deterministic SQLite rebuild: {h_main} != {s1['db_sha256']}")
         finally:
-            det_tmp.unlink(missing_ok=True)
+            # unlink only removed the main file; the -wal / -shm sidecars that
+            # build_database may create were left behind in research/rag/.
+            for leftover in (
+                det_tmp,
+                Path(str(det_tmp) + "-wal"),
+                Path(str(det_tmp) + "-shm"),
+            ):
+                leftover.unlink(missing_ok=True)
 
     if not DB_PATH.exists():
         stage4_errs.append(f"Missing SQLite DB: {DB_PATH}")
@@ -444,9 +479,15 @@ def run_validation(
                 stage4_errs.append("vocab_idf table is empty")
 
             src_counts = json.loads(manifest.get("source_records_json", "{}"))
-            for k, expected in (("software", 59), ("manufacturers", 22), ("papers", 49)):
-                if src_counts.get(k) != expected:
-                    stage4_errs.append(f"Manifest source_records[{k!r}]={src_counts.get(k)} != {expected}")
+            # Derived from corpus_specs rather than a second hardcoded copy: the
+            # expected minimums lived in two places, so growing a corpus meant
+            # editing both and a missed edit produced a confusing manifest error.
+            for domain_key, _cpath, _sname, expected_min in corpus_specs:
+                if src_counts.get(domain_key) != expected_min:
+                    stage4_errs.append(
+                        f"Manifest source_records[{domain_key!r}]="
+                        f"{src_counts.get(domain_key)} != {expected_min}"
+                    )
             if int(src_counts.get("report_sections", 0)) < 1:
                 stage4_errs.append("Manifest report_sections < 1")
 
@@ -484,7 +525,12 @@ def run_validation(
                             break
                     if build_rag.canonical_chunk_hash(chunk_obj) != row["content_hash"]:
                         stage4_errs.append(f"chunk {row['chunk_id']}: content_hash mismatch")
-                        break
+                        # The unconditional break here meant a systemic hash
+                        # regression reported exactly one chunk and left every
+                        # later chunk unvalidated. Cap it the same way as the
+                        # schema errors above.
+                        if len(stage4_errs) >= 15:
+                            break
         finally:
             conn.close()
 
@@ -498,21 +544,48 @@ def run_validation(
     if total_research_bytes > 5 * 1024 * 1024:
         stage4_errs.append(f"Total research/ size {total_research_bytes} bytes > 5 MiB cap")
 
-    # Cargo / npm / .gitignore isolation checks
-    cargo_toml = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    m_def = re.search(r"default-members\s*=\s*\[([^\]]*)\]", cargo_toml, re.DOTALL)
-    if not m_def:
-        stage4_errs.append("Cargo.toml missing default-members")
-    elif "sculta-print" in m_def.group(1) or "research" in m_def.group(1):
-        stage4_errs.append("Cargo.toml default-members must exclude sculta-print and research")
+    # Cargo / npm / .gitignore isolation checks. These reads were unguarded, so
+    # a missing Cargo.toml / package.json / .gitignore raised FileNotFoundError
+    # (or JSONDecodeError) and aborted the whole report instead of failing the
+    # isolation check. Read defensively and record the gap.
+    def _read_repo_meta(name: str) -> str | None:
+        path = REPO_ROOT / name
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError as exc:
+            stage4_errs.append(f"Cannot read {name} for isolation checks: {exc}")
+            return None
 
-    pkg_json = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
-    if any("research" in str(entry) for entry in pkg_json.get("files", [])):
-        stage4_errs.append("package.json files must exclude research/")
+    cargo_toml = _read_repo_meta("Cargo.toml")
+    if cargo_toml is not None:
+        m_def = re.search(r"default-members\s*=\s*\[([^\]]*)\]", cargo_toml, re.DOTALL)
+        if not m_def:
+            stage4_errs.append("Cargo.toml missing default-members")
+        elif "sculta-print" in m_def.group(1) or "research" in m_def.group(1):
+            stage4_errs.append("Cargo.toml default-members must exclude sculta-print and research")
 
-    gitignore_lines = {ln.strip() for ln in (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()}
-    if ".env" not in gitignore_lines:
-        stage4_errs.append(".gitignore must contain .env")
+    pkg_json_raw = _read_repo_meta("package.json")
+    pkg_json: dict[str, Any] = {}
+    if pkg_json_raw is not None:
+        try:
+            pkg_json = json.loads(pkg_json_raw)
+        except json.JSONDecodeError as exc:
+            stage4_errs.append(f"package.json is not valid JSON: {exc}")
+    # npm `files` supports negation ("!research/**"), which a substring test
+    # cannot tell apart from an inclusion -- so a correct exclusion was reported
+    # as a violation. Honour the leading "!" and skip it.
+    pkg_files = [str(entry) for entry in pkg_json.get("files", [])]
+    included = [e for e in pkg_files if not e.lstrip().startswith("!")]
+    if any("research" in e for e in included):
+        stage4_errs.append(
+            f"package.json files must exclude research/; offending entries: {[e for e in included if 'research' in e]}"
+        )
+
+    gitignore_raw = _read_repo_meta(".gitignore")
+    if gitignore_raw is not None:
+        gitignore_lines = {ln.strip() for ln in gitignore_raw.splitlines()}
+        if ".env" not in gitignore_lines:
+            stage4_errs.append(".gitignore must contain .env")
 
     record_check(
         "stage4_rag_db_and_isolation",
@@ -930,7 +1003,9 @@ def run_validation(
                 except json.JSONDecodeError as exc:
                     stage5_errs.append(f"query_rag --top-k {bad_k} invalid JSON: {exc}")
     else:
-        p95_ms = 0.0
+        # None, not 0.0: no query ran, so there is no latency to report. 0.0 read
+        # as "fast" in the JSON summary.
+        p95_ms = None
         stage5_errs.append("Skipped RAG queries because DB is missing")
 
     record_check(

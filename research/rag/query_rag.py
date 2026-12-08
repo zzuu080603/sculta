@@ -127,17 +127,6 @@ def _make_snippet(text: str, query_tokens: list[str], max_len: int = 240) -> str
     return window
 
 
-def _reconstruct_metadata(row: sqlite3.Row) -> dict[str, Any]:
-    meta = json.loads(row["metadata_json"])
-    meta.setdefault("tech", json.loads(row["tech_json"]))
-    meta.setdefault("manufacturer", row["manufacturer"])
-    meta.setdefault("protocol", json.loads(row["protocol_json"]))
-    meta.setdefault("category", row["category"])
-    meta.setdefault("fault_code_prefix", json.loads(row["fault_prefix_json"]))
-    meta.setdefault("tags", json.loads(row["tags_json"]))
-    return meta
-
-
 def _reconstruct_metadata_tuple(row: tuple[Any, ...]) -> dict[str, Any]:
     meta = json.loads(row[14])
     meta.setdefault("tech", json.loads(row[10]))
@@ -147,67 +136,6 @@ def _reconstruct_metadata_tuple(row: tuple[Any, ...]) -> dict[str, Any]:
     meta.setdefault("fault_code_prefix", json.loads(row[12]))
     meta.setdefault("tags", json.loads(row[13]))
     return meta
-
-
-def _matches_filters(
-    row: sqlite3.Row,
-    *,
-    domain: str | None,
-    tech: str | None,
-    manufacturer: str | None,
-    protocol: str | None,
-    category: str | None,
-    fault_prefix: str | None,
-) -> tuple[bool, dict[str, Any]]:
-    if domain and row["domain"].lower() != domain.strip().lower():
-        return False, {}
-    if category and row["category"].lower() != category.strip().lower():
-        return False, {}
-
-    if manufacturer:
-        m_q = manufacturer.strip().lower()
-        m_norm = _norm_ident(manufacturer)
-        row_m = (row["manufacturer"] or "").lower()
-        row_eid = row["entity_id"].lower()
-        row_title_norm = _norm_ident(row["title"])
-        if not (
-            row_m == m_q
-            or row_eid == m_q
-            or (m_norm and (_norm_ident(row_m) == m_norm or _norm_ident(row_eid) == m_norm or m_norm in row_title_norm))
-        ):
-            return False, {}
-
-    if tech:
-        t_q = tech.strip().lower()
-        if t_q == "fff":
-            t_q = "fdm"
-        tech_list = [x.lower() for x in json.loads(row["tech_json"])]
-        if t_q not in tech_list:
-            return False, {}
-
-    if protocol:
-        p_q = protocol.strip().lower()
-        proto_list = [x.lower() for x in json.loads(row["protocol_json"])]
-        if p_q not in proto_list and not any(p_q in p for p in proto_list):
-            return False, {}
-
-    meta = _reconstruct_metadata(row)
-    if fault_prefix:
-        fp_q = fault_prefix.strip().lower()
-        fp_nohash = fp_q.lstrip("#")
-        fp_list = [x.lower() for x in meta["fault_code_prefix"]]
-        fc_list = [x.lower() for x in meta.get("fault_codes", [])]
-
-        def _matches_fp(cand: str) -> bool:
-            if len(fp_q) <= 3 and "error".startswith(fp_q) and (cand.startswith("error ") or cand.startswith("err:")):
-                return False
-            return cand.startswith(fp_q) or (bool(fp_nohash) and cand.lstrip("#").startswith(fp_nohash))
-
-        matched_fp = any(_matches_fp(x) for x in (*fp_list, *fc_list))
-        if not matched_fp:
-            return False, {}
-
-    return True, meta
 
 
 def query_kb(
@@ -518,7 +446,9 @@ def query_kb(
                                 in_sec_or_text = q_lower in fold_diacritics(text_raw).lower()
                         if in_sec_or_text:
                             exact_bonus = 0.12
-                        elif fault_codes_lower and any(tok in fault_codes_lower for tok in q_code_tokens):
+                        elif fault_codes_lower and any(
+                            tok in fc for fc in fault_codes_lower for tok in q_code_tokens
+                        ):
                             exact_bonus = 0.15
 
             if bm25_norm == 0.0 and tfidf_cos == 0.0 and exact_bonus == 0.0:
