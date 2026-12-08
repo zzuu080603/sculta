@@ -188,15 +188,10 @@ bool_op(base, hole, 'DIFFERENCE')
         ),
         expected_bbox=((-0.9, -0.9, 0.0), (0.9, 0.9, 3.6)),
         ref_bpy="""
-s1 = cyl("s1", 0.9, 0.4, 32, (0, 0, 0.2))
-s2 = cyl("s2", 0.5, 1.24, 32, (0, 0, 1.0))
-s3 = cyl("s3", 0.75, 0.64, 32, (0, 0, 1.9))
-s4 = cyl("s4", 0.4, 1.04, 32, (0, 0, 2.7))
-s5 = cyl("s5", 0.25, 0.44, 32, (0, 0, 3.4))
-# Use exact spans with tiny overlap only inside larger cylinder so outer heights stay exact
-bpy.data.objects.remove(s2, do_unlink=True); bpy.data.objects.remove(s3, do_unlink=True)
-bpy.data.objects.remove(s4, do_unlink=True); bpy.data.objects.remove(s5, do_unlink=True)
-base = s1
+# Exact spans, no overlap: each section starts where the previous one ends, so
+# the outer heights are exact. (An earlier version built s2..s5 and deleted them
+# again; the comment claimed a "tiny overlap", which the code never applied.)
+base = cyl("s1", 0.9, 0.4, 32, (0, 0, 0.2))
 for r, z0, z1 in [(0.5, 0.4, 1.6), (0.75, 1.6, 2.2), (0.4, 2.2, 3.2), (0.25, 3.2, 3.6)]:
     bool_op(base, cyl("sec", r, z1 - z0, 32, (0, 0, 0.5 * (z0 + z1))), 'UNION')
 """,
@@ -275,8 +270,9 @@ bool_op(nut, cyl("bore", 0.5, 1.2, 32, (0, 0, 0)), 'DIFFERENCE')
             "Model a coffee mug standing on Z=0, centered at X=0, Y=0 (Z-up): "
             "a hollow cylindrical cup body with outer radius 0.6, inner radius 0.48, height 1.4 (Z in [0.0, 1.4]), "
             "and solid floor thickness 0.14 (cavity Z in [0.14, 1.4]). "
-            "Attach a C-shaped handle on the +X side spanning Z in [0.35, 1.05] and extending outward to X=1.05 "
-            "(handle tube radius ~0.08). Smooth cleanly so the result is a single watertight manifold mesh."
+            "Attach a C-shaped handle on the +X side whose centerline spans Z in [0.35, 1.05] and reaches X=1.05 "
+            "(handle tube radius ~0.08, so the tube surface itself spans Z in about [0.27, 1.13]). "
+            "Smooth cleanly so the result is a single watertight manifold mesh."
         ),
         expected_bbox=((-0.6, -0.6, 0.0), (1.05, 0.6, 1.4)),
         ref_bpy="""
@@ -445,26 +441,41 @@ base = make_obj("chess_pawn", bm)
 TASK_BY_ID: Dict[str, TaskSpec] = {t.id: t for t in TASKS}
 
 
-def generate_reference_meshes() -> None:
+def generate_reference_meshes(timeout_s: int = 120) -> None:
+    if not Path(BLENDER_BIN).exists():
+        # subprocess.run raises a bare FileNotFoundError here, which says nothing
+        # about BLENDER_BIN being the thing that is wrong.
+        raise RuntimeError(
+            f"Blender not found at {BLENDER_BIN!r}. Set BLENDER_BIN or put blender on PATH."
+        )
     REF_DIR.mkdir(parents=True, exist_ok=True)
     for t in TASKS:
         out = REF_DIR / f"{t.id}.glb"
+        # A .glb left over from an earlier run would satisfy out.exists() even if
+        # Blender died before writing anything, so the task would be reported OK
+        # with last run's mesh.
+        out.unlink(missing_ok=True)
         script = f"OUT_PATH = {str(out)!r}\n" + HEADER_BPY + t.ref_bpy + EXPORT_FOOTER
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
             f.write(script)
             sp = f.name
         try:
-            r = subprocess.run(
-                [BLENDER_BIN, "--background", "--factory-startup", "--python", sp],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            try:
+                r = subprocess.run(
+                    [BLENDER_BIN, "--background", "--factory-startup", "--python", sp],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"Timed out after {timeout_s}s generating reference for {t.id}"
+                ) from exc
             if r.returncode != 0 or not out.exists():
                 raise RuntimeError(f"Failed ref {t.id}: {r.stderr[-600:]}")
             print(f"[REF OK] {t.id:20s} -> {out.stat().st_size:7d} bytes")
         finally:
-            os.unlink(sp)
+            Path(sp).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

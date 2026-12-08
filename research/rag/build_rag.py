@@ -270,7 +270,12 @@ def extract_fault_prefixes(codes: list[str], taxonomy: str = "") -> list[str]:
                 prefixes.add(m_dot.group(1))
 
     if taxonomy:
-        for tok in re.findall(r"\b(?:HMS_|QDE|QDC|ER\b|E00|CM\b|M122|ADC_ERR|TC_ERR|ERR_)\w*", taxonomy):
+        # The alternation used to contain ER\b and CM\b. A \b after the letters
+        # requires a non-word char next, so "ER18" and "CM2784" never matched and
+        # those families were silently dropped from every taxonomy-derived prefix
+        # list. Longer alternatives also have to come first, or "ER" swallows
+        # "ERR_" and "ADC_ERR".
+        for tok in re.findall(r"\b(?:HMS_|ADC_ERR|TC_ERR|ERR_|QDE|QDC|E00|ER|CM|M122)\w*", taxonomy):
             prefixes.add(tok)
 
     return sorted(p for p in prefixes if p.strip())
@@ -596,8 +601,24 @@ def chunk_manufacturers(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         )
 
         for idx, fault in enumerate(tf["example_fault_codes"]):
+            # A non-dict entry or a non-string code used to raise TypeError /
+            # AttributeError here and abort the whole build. validate_kb reports
+            # the schema violation, so turn it into a clear build error instead.
+            if not isinstance(fault, dict):
+                raise ValueError(
+                    f"{eid}: example_fault_codes[{idx}] is {type(fault).__name__}, expected object"
+                )
+            if not isinstance(fault.get("code"), str):
+                raise ValueError(
+                    f"{eid}: example_fault_codes[{idx}].code is "
+                    f"{type(fault.get('code')).__name__}, expected string"
+                )
             f_code = fault["code"].strip()
-            f_prefixes = extract_fault_prefixes([f_code])
+            # The aggregate chunk above passes the taxonomy, so a family that only
+            # appears in the taxonomy text (ER18, CM2784) was present there and
+            # missing here -- the same fault code had two different prefix sets
+            # depending on which chunk you looked at.
+            f_prefixes = extract_fault_prefixes([f_code], tf["fault_code_taxonomy"])
             meta_fault = dict(meta_aspect)
             meta_fault["fault_code_prefix"] = f_prefixes
             meta_fault["fault_codes"] = [f_code]
@@ -722,9 +743,19 @@ def chunk_report(report_path: Path) -> list[dict[str, Any]]:
     flush()
 
     chunks: list[dict[str, Any]] = []
+    used_slugs: set[str] = set()
     for h2, heading, body_parts in sections:
         m_num = re.match(r"^(\d+(?:\.\d+)?)\b", heading)
         sec_slug = f"sec_{m_num.group(1).replace('.', '_')}" if m_num else f"sec_{len(chunks)+1}"
+        # Two headings can share a leading number (a repeated "## 1 ..." or an h3
+        # numbered like its parent). chunk_id is the PRIMARY KEY, so a collision
+        # surfaced as a bare sqlite3.IntegrityError deep inside executemany.
+        if sec_slug in used_slugs:
+            suffix = 2
+            while f"{sec_slug}_{suffix}" in used_slugs:
+                suffix += 1
+            sec_slug = f"{sec_slug}_{suffix}"
+        used_slugs.add(sec_slug)
         is_bench = "nurb-benchmarks" in h2.lower() or "nurb-benchmarks" in heading.lower()
         primary_url = "https://github.com/Shpigford/nurb-benchmarks" if is_bench else "https://github.com/Shpigford/nurb"
         body = "\n".join(body_parts).strip()
@@ -733,7 +764,17 @@ def chunk_report(report_path: Path) -> list[dict[str, Any]]:
         else:
             full_text = f"{h2}\n{body}"
         protocols = extract_protocols(full_text)
-        tags = sorted({"report", "nurb", "nurb_benchmarks", "fdm", *protocols})
+        # primary_url already distinguishes the two repos via is_bench, but every
+        # report chunk was tagged "nurb_benchmarks" regardless, so a tag search
+        # for nurb_benchmarks returned plain nurb sections too.
+        tags = sorted(
+            {
+                "report",
+                "nurb_benchmarks" if is_bench else "nurb",
+                "fdm",
+                *protocols,
+            }
+        )
         meta = {
             "tech": ["fdm"],
             "manufacturer": None,
@@ -869,6 +910,7 @@ def build_database(
             sidecar.unlink()
 
     conn = sqlite3.connect(str(tmp_path))
+    build_ok = False
     try:
         conn.execute("PRAGMA journal_mode=DELETE;")
         conn.execute("PRAGMA synchronous=OFF;")
@@ -928,7 +970,11 @@ def build_database(
         )
 
         chunk_rows = []
-        for idx, (chunk, (tfidf_json, tfidf_norm)) in enumerate(zip(chunks, chunk_tfidf), start=1):
+        # strict=True: doc_tokens and chunk_tfidf are both built from chunks, so a
+        # length mismatch means a bug above, not something to truncate away.
+        for idx, (chunk, (tfidf_json, tfidf_norm)) in enumerate(
+            zip(chunks, chunk_tfidf, strict=True), start=1
+        ):
             meta = chunk["metadata"]
             extra_meta = {
                 k: v
@@ -994,8 +1040,18 @@ def build_database(
         integrity = conn.execute("PRAGMA integrity_check;").fetchone()
         if not integrity or integrity[0] != "ok":
             raise RuntimeError(f"SQLite integrity_check failed: {integrity}")
+        build_ok = True
     finally:
         conn.close()
+        if not build_ok:
+            # Every failure path (IntegrityError, the integrity_check above, a
+            # malformed corpus record) used to leave <db>.tmp on disk.
+            for leftover in (
+                tmp_path,
+                Path(str(tmp_path) + "-wal"),
+                Path(str(tmp_path) + "-shm"),
+            ):
+                leftover.unlink(missing_ok=True)
 
     size_bytes = tmp_path.stat().st_size
     max_bytes = int(max_db_mb * 1024 * 1024)
