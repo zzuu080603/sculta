@@ -31,16 +31,23 @@ def run_sculta(code: str, out_glb: Path | None = None, scene: bool = False):
     if out_glb:
         cmd += ["--out", str(out_glb)]
     t0 = time.perf_counter()
-    r = subprocess.run(cmd, input=code, text=True, capture_output=True, timeout=30)
+    try:
+        r = subprocess.run(cmd, input=code, text=True, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f"sculta eval timed out after 30s for: {code[:120]!r}") from exc
     ms = (time.perf_counter() - t0) * 1000.0
     assert r.returncode == 0, f"sculta failed:\n{r.stderr}\n{r.stdout}"
     return r.stdout, ms
 
 
 def load_mesh(p: Path, merge: bool = True) -> trimesh.Trimesh:
-    m = trimesh.load(str(p), force=None)
+    m = trimesh.load(str(p))
     if isinstance(m, trimesh.Scene):
-        m = trimesh.util.concatenate([g for g in m.dump() if isinstance(g, trimesh.Trimesh)])
+        parts = [g for g in m.dump() if isinstance(g, trimesh.Trimesh)]
+        if not parts:
+            # concatenate([]) raised a bare error that never mentioned the file.
+            raise AssertionError(f"{p.name}: scene contains no mesh geometry")
+        m = trimesh.util.concatenate(parts)
     if merge:
         m.merge_vertices()
     return m
@@ -55,14 +62,35 @@ def check_1_mcp_budget():
         {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "inspect", "arguments": {"topic": "curves"}}},
         {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "inspect", "arguments": {"topic": "remesh"}}},
     ]
-    r = subprocess.run([SCULTA_MCP], input="\n".join(json.dumps(x) for x in reqs) + "\n", text=True, capture_output=True)
+    try:
+        r = subprocess.run(
+            [SCULTA_MCP],
+            input="\n".join(json.dumps(x) for x in reqs) + "\n",
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError("sculta-mcp did not respond within 60s") from exc
     assert r.returncode == 0, r.stderr
-    resps = [json.loads(l) for l in r.stdout.strip().splitlines()]
-    tools_json = json.dumps(resps[1]["result"]["tools"], separators=(",", ":"))
+    # Address responses by id. Indexing into the stdout lines made a single
+    # notification (which carries no id) shift every later lookup, so the token
+    # budget was measured on the wrong response and the isError checks landed on
+    # the wrong tool call.
+    by_id = {}
+    for line in r.stdout.strip().splitlines():
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        if isinstance(obj, dict) and "id" in obj:
+            by_id[obj["id"]] = obj
+    for want in (2, 3, 4, 5, 6):
+        assert want in by_id, f"no response for request id {want}: got {sorted(by_id)}"
+    tools_json = json.dumps(by_id[2]["result"]["tools"], separators=(",", ":"))
     toks = len(ENC.encode(tools_json))
     assert toks < 800, f"MCP schema budget exceeded: {toks} >= 800!"
-    for idx in [2, 3, 4, 5]:
-        assert not resps[idx]["result"]["isError"], resps[idx]
+    for idx in (3, 4, 5, 6):
+        assert not by_id[idx]["result"]["isError"], by_id[idx]
     print(f"PASS 1/8 [MCP Budget]: tools/list = {toks} o200k tokens (< 800!) + all progressive topics OK")
     return toks
 
@@ -161,6 +189,7 @@ bpy.ops.export_scene.gltf(filepath={str(bl_twist)!r}, export_format='GLB', expor
 """
     subprocess.run([BLENDER, "--background", "--factory-startup", "--python-expr", py], check=True, capture_output=True)
     mb = load_mesh(bl_twist)
+    assert abs(mb.volume) > 1e-9, f"Blender twist mesh has no volume: {mb.volume}"
     vol_diff_pct = abs(sculta_vols["twist"][0] - abs(mb.volume)) / abs(mb.volume) * 100.0
     assert vol_diff_pct < 2.0, f"Twist parity mismatch: sculta={sculta_vols['twist'][0]} vs blender={abs(mb.volume)}"
     print(f"PASS 5/8 [Deformers 5/5]: bend/twist/taper/curve/lattice all WT=ok NM=0 | Twist 1:1 Blender vol delta = {vol_diff_pct:.2f}%")
@@ -211,13 +240,32 @@ def check_7_uv_benchmark(td: Path):
         charts, util, stretch, inv = int(m_stat.group(1)), float(m_stat.group(2)), float(m_stat.group(3)), int(m_stat.group(4))
         # Read raw TEXCOORD_0 float32 UVs directly from GLB BIN chunk
         raw = p.read_bytes()
+        assert raw[:4] == b"glTF", f"{name}: not a GLB (magic {raw[:4]!r})"
         jlen = int.from_bytes(raw[12:16], "little")
         gltf = json.loads(raw[20:20 + jlen].decode())
         bin_start = 20 + jlen + 8
-        uv_acc = gltf["accessors"][gltf["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"]]
-        uv_bv = gltf["bufferViews"][uv_acc["bufferView"]]
-        off = bin_start + uv_bv.get("byteOffset", 0) + uv_acc.get("byteOffset", 0)
-        uv_arr = np.frombuffer(raw[off:off + uv_acc["count"] * 8], dtype=np.float32).reshape(-1, 2)
+        # Take the first primitive that actually carries TEXCOORD_0 rather than
+        # assuming primitives[0] has one, and honour byteStride.
+        uv_acc = uv_bv = None
+        for prim in gltf["meshes"][0]["primitives"]:
+            if "TEXCOORD_0" in prim["attributes"]:
+                uv_acc = gltf["accessors"][prim["attributes"]["TEXCOORD_0"]]
+                uv_bv = gltf["bufferViews"][uv_acc["bufferView"]]
+                break
+        assert uv_acc is not None, f"{name}: no TEXCOORD_0 in any primitive"
+        assert uv_acc["componentType"] == 5126 and uv_acc["type"] == "VEC2", (
+            f"{name}: TEXCOORD_0 is {uv_acc['type']}/{uv_acc['componentType']}, expected VEC2/float32"
+        )
+        base = bin_start + uv_bv.get("byteOffset", 0) + uv_acc.get("byteOffset", 0)
+        stride = uv_bv.get("byteStride", 8)
+        if stride == 8:
+            uv_arr = np.frombuffer(raw[base:base + uv_acc["count"] * 8], dtype=np.float32).reshape(-1, 2)
+        else:
+            rows = [
+                np.frombuffer(raw[base + i * stride:base + i * stride + 8], dtype=np.float32)
+                for i in range(uv_acc["count"])
+            ]
+            uv_arr = np.asarray(rows, dtype=np.float32).reshape(-1, 2)
         assert uv_arr.min() >= -1e-4 and uv_arr.max() <= 1.0 + 1e-4, f"UV OOB [{uv_arr.min()}, {uv_arr.max()}]"
         utils.append(util)
         stretches.append(stretch)

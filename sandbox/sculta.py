@@ -45,7 +45,9 @@ def _is_runnable(path: Path) -> bool:
             check=False,
         )
         return res.returncode == 0
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
+        # TimeoutExpired is not an OSError subclass, so a binary that hung on
+        # --version used to propagate out of the probe and abort the search.
         return False
 
 
@@ -64,7 +66,10 @@ def _ensure_executable(candidate: Path) -> str | None:
 
     # Fallback for noexec mounts (e.g. /mnt/data in ChatGPT VM or read-only layers):
     # copy to a writable temp directory and mark executable.
-    tmp_bin = Path(tempfile.gettempdir()) / "sculta"
+    # Per-process name: a fixed /tmp/sculta was shared by every concurrent user
+    # of this helper, so one process could replace the binary another was about
+    # to execute.
+    tmp_bin = Path(tempfile.gettempdir()) / f"sculta-{os.getpid()}"
     try:
         if tmp_bin.resolve() != candidate.resolve():
             shutil.copy2(candidate, tmp_bin)
@@ -76,6 +81,25 @@ def _ensure_executable(candidate: Path) -> str | None:
     return None
 
 
+def _loads_payload(stdout: str) -> dict[str, Any]:
+    """Parse the JSON payload out of stdout, tolerating leading log lines."""
+    text = stdout.strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    # json.loads on the whole stdout dies on a single preceding log line. Try
+    # each position that opens a JSON value.
+    for i, ch in enumerate(text):
+        if ch not in "{[":
+            continue
+        try:
+            return json.loads(text[i:])
+        except json.JSONDecodeError:
+            continue
+    raise ValueError(f"no JSON payload found in sculta output: {stdout[-400:]!r}")
+
+
 def find_binary(bin_path: str | os.PathLike[str] | None = None) -> str:
     """Locate a runnable `sculta` binary, copying out of noexec mounts if needed."""
     global _CACHED_BIN
@@ -85,8 +109,14 @@ def find_binary(bin_path: str | os.PathLike[str] | None = None) -> str:
             return resolved
         raise FileNotFoundError(f"Sculta binary at '{bin_path}' could not be executed.")
 
-    if _CACHED_BIN and Path(_CACHED_BIN).is_file():
-        return _CACHED_BIN
+    if _CACHED_BIN:
+        cached = Path(_CACHED_BIN)
+        # is_file() alone lets a cached path that lost its execute bit (or was
+        # replaced) through, and the failure then surfaces as a bare
+        # FileNotFoundError from subprocess.
+        if cached.is_file() and os.access(cached, os.X_OK):
+            return _CACHED_BIN
+        _CACHED_BIN = None
 
     here = Path(__file__).resolve().parent
     candidates: list[Path] = []
@@ -95,9 +125,12 @@ def find_binary(bin_path: str | os.PathLike[str] | None = None) -> str:
     candidates.extend(
         [
             here / "sculta",
-            Path(tempfile.gettempdir()) / "sculta",
             Path("/opt/bin/sculta"),  # AWS Lambda Layer default bin path
             Path("/mnt/data/sculta"),  # ChatGPT VM uploaded file path
+            # A world-writable /tmp/sculta was searched ahead of /opt/bin and
+            # PATH, so anything that could write /tmp could choose which binary
+            # this helper executes. It is still written by the noexec fallback in
+            # _ensure_executable, just never searched for.
         ]
     )
     if which := shutil.which("sculta"):
@@ -125,7 +158,10 @@ def spec(
     args = [find_binary(bin_path), "spec", "--dialect", dialect]
     if gbnf:
         args.append("--gbnf")
-    res = subprocess.run(args, capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, check=False, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"sculta spec timed out after 60s: {exc}") from exc
     if res.returncode != 0:
         raise RuntimeError((res.stderr or res.stdout).strip())
     return res.stdout
@@ -169,11 +205,16 @@ def eval_pipe(
     if draw is not None:
         args.extend(["--draw", str(draw)])
 
-    res = subprocess.run(args, input=code, capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run(
+            args, input=code, capture_output=True, text=True, check=False, timeout=300
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"sculta eval timed out after 300s: {exc}") from exc
     if res.returncode != 0:
         detail = (res.stderr or res.stdout).strip()
         raise RuntimeError(f"sculta eval failed (exit {res.returncode}): {detail}")
-    return json.loads(res.stdout) if as_json else res.stdout
+    return _loads_payload(res.stdout) if as_json else res.stdout
 
 
 def export_mesh(
