@@ -328,9 +328,12 @@ def probe_mcp_server(
     assert len(tools) == 4, f"Expected 4 tools for {cmd}, got {len(tools)}: {tool_names}"
     assert tool_names == expected_tools, f"Unexpected tools {tool_names} != {expected_tools}"
 
-    compact_tools_json = json.dumps(tools, separators=(",", ":"))
-    pretty_tools_json = json.dumps(tools, indent=2)
-    compact_result_json = json.dumps(result, separators=(",", ":"))
+    # ensure_ascii=False on all three: the default escapes non-ASCII to \uXXXX,
+    # so both the byte count and the o200k token count described a payload the
+    # server never sends, overstating the schema cost these numbers report.
+    compact_tools_json = json.dumps(tools, separators=(",", ":"), ensure_ascii=False)
+    pretty_tools_json = json.dumps(tools, indent=2, ensure_ascii=False)
+    compact_result_json = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
 
     return {
         "command": cmd,
@@ -1269,6 +1272,11 @@ def benchmark_rag(enc: tiktoken.Encoding, rag_runs: int) -> dict[str, Any]:
             timing = summarize_latencies(latencies_ms)
             assert timing["p95_ms"] < 100.0, f"k={k}: p95_ms={timing['p95_ms']} >= 100.0"
 
+            # The asserts above compare against len(RAG_QUERY_SUITE), so an empty
+            # suite passed all three vacuously and then divided by zero here.
+            assert text_tokens_per_query, f"k={k}: no per-query token samples recorded"
+            assert emb_tokens_per_query, f"k={k}: no per-query embedding samples recorded"
+            assert resp_tokens_per_query, f"k={k}: no per-query response samples recorded"
             mean_text = round(sum(text_tokens_per_query) / len(text_tokens_per_query), 2)
             mean_emb = round(sum(emb_tokens_per_query) / len(emb_tokens_per_query), 2)
             mean_resp = round(sum(resp_tokens_per_query) / len(resp_tokens_per_query), 2)

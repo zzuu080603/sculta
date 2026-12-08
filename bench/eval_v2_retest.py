@@ -132,12 +132,23 @@ def main() -> None:
     print("\n=== v0.2 4-MODEL RE-TEST SUMMARY (SUITE_6, low reasoning) ===")
     for m in MODELS_4:
         sub = [r for r in results if r["model"] == m]
+        # A model with no recorded trials used to crash the summary:
+        # statistics.median() raises StatisticsError on empty data and
+        # 100*p1/len(sub) is a ZeroDivisionError, so one missing model took the
+        # whole report down instead of showing a zero row.
+        if not sub:
+            print(f"  {m:30s} (no trials recorded)")
+            continue
         p1 = sum(r["turn1_pass"] for r in sub)
         p2 = sum(r["turn2_pass"] for r in sub)
         med_exec = statistics.median(r["exec_ms"] for r in sub)
         avg_tok = statistics.mean(r["total_tokens"] for r in sub)
         avg_iou = statistics.mean(r["iou"] for r in sub)
         print(f"  {m:30s} Pass@1={p1}/{len(sub)} ({100*p1/len(sub):5.1f}%) Pass@2={p2}/{len(sub)} ({100*p2/len(sub):5.1f}%) med_exec={med_exec:5.2f}ms avg_tok={avg_tok:6.0f} avg_IoU={avg_iou:.3f}")
+
+    if not results:
+        print("  (no trials recorded at all)")
+        return
 
     p1_all = sum(r["turn1_pass"] for r in results)
     p2_all = sum(r["turn2_pass"] for r in results)

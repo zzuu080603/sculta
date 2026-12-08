@@ -212,11 +212,23 @@ def eval_uv_suite(repeats: int = 2) -> Tuple[bool, Dict[str, Any]]:
             times_ms.append(med_ms)
             charts_list.append(charts)
 
+    # Every aggregate below divided by len() of a list that only grows when a
+    # mesh is processed. If the loop above skipped every mesh (failed load,
+    # early continue), these were ZeroDivisionErrors -- an unhandled crash that
+    # looks like an infrastructure failure rather than "no data".
+    if not utils:
+        return False, {"error": "no mesh produced usable util/stretch/timing data"}
+
     mean_util = sum(utils) / len(utils)
     mean_stretch = sum(stretches) / len(stretches)
     total_ms = sum(times_ms)
     mean_charts = sum(charts_list) / len(charts_list)
-    tier1_util = sum(per_mesh[k]["util"] for k in ("box", "flange", "enclosure", "bevel_cyl", "sphere", "mug")) / 6.0
+    # The old form summed six hardcoded keys and divided by a hardcoded 6.0, so a
+    # missing key raised KeyError and a partially-populated dict skewed the mean.
+    tier1_keys = [k for k in ("box", "flange", "enclosure", "bevel_cyl", "sphere", "mug") if k in per_mesh]
+    if not tier1_keys:
+        return False, {"error": "no tier1 mesh present in per_mesh"}
+    tier1_util = sum(per_mesh[k]["util"] for k in tier1_keys) / len(tier1_keys)
 
     if mean_stretch > 1.045:
         return False, {"error": f"mean_stretch {mean_stretch:.4f} > 1.045"}

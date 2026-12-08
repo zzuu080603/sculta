@@ -7,7 +7,8 @@ Computes:
     * Chamfer Distance (symmetric mean L2 over N=4096 surface samples)
     * Hausdorff Distance (99th percentile & max symmetric surface distance)
     * Volumetric IoU (3D occupancy grid overlap via ray/containment sampling)
-    * Surface Normal Consistency (mean |dot| of nearest-point normals)
+    * Surface Normal Consistency (mean signed dot of nearest-point normals; the
+      sign matters, so an inverted-winding mesh scores negative and fails)
     * Bounding-box max corner error
   - Downstream compatibility: warning-free import into stock headless Blender 5.3.0
 """
@@ -245,7 +246,20 @@ def verify_mesh(
             fail_reasons=(f"load_error: {e}",),
         )
 
-    ref = load_unified_mesh(ref_path)
+    # The reference load was unguarded while the candidate load was wrapped, so a
+    # missing or corrupt reference crashed the caller (gate_verify.py has no
+    # try/except around verify_mesh) instead of reporting a failed verification.
+    try:
+        ref = load_unified_mesh(ref_path)
+    except Exception as e:
+        return VerifyResult(
+            valid_load=False, watertight=False, is_volume=False, non_manifold_edges=-1,
+            degenerate_faces=-1, nan_verts=-1, vertices=0, faces=0, euler_number=0,
+            components=0, volume=0.0, bbox_min=(0, 0, 0), bbox_max=(0, 0, 0),
+            bbox_err=999.0, chamfer=999.0, hausdorff_99=999.0, hausdorff_max=999.0,
+            volumetric_iou=0.0, normal_consistency=0.0, passed=False,
+            fail_reasons=(f"reference_load_error: {ref_path}: {e}",),
+        )
     nan_verts = int(np.sum(~np.isfinite(cand.vertices)))
     deg_faces = int(np.sum(cand.area_faces < 1e-10))
     nm_edges = count_non_manifold_edges(cand)
@@ -283,7 +297,13 @@ def verify_mesh(
     nc2 = np.sum(norm_r * norm_c[idx_rc], axis=1)
     normal_cons = float(0.5 * (np.mean(nc1) + np.mean(nc2)))
 
-    iou = compute_volumetric_iou(cand, ref, res=24) if (watertight and is_vol) else 0.0
+    # IoU is only meaningful for a closed, outward-oriented volume. The old code
+    # substituted 0.0 for the unmeasurable case and then appended
+    # "iou=0.000<0.80" to fail_reasons, so a sentinel was reported in the results
+    # as if it had been measured. The non-manifold / not-volume reasons are
+    # already recorded above; here the field just stays unmeasured.
+    iou_measured = watertight and is_vol
+    iou = compute_volumetric_iou(cand, ref, res=24) if iou_measured else 0.0
 
     # Normalize thresholds by reference diagonal
     diag = float(np.linalg.norm(ref.bounds[1] - ref.bounds[0]))
@@ -307,7 +327,7 @@ def verify_mesh(
         fail_reasons.append(f"bbox_err={bbox_err:.3f}")
     if chamfer > 0.025 * diag:
         fail_reasons.append(f"chamfer={chamfer:.4f}>{0.025*diag:.4f}")
-    if iou < 0.80:
+    if iou_measured and iou < 0.80:
         fail_reasons.append(f"iou={iou:.3f}<0.80")
     if normal_cons < 0.85:
         fail_reasons.append(f"normal_cons={normal_cons:.3f}<0.85")

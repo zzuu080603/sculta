@@ -79,7 +79,7 @@ CANONICAL_PIPE_SCRIPTS: Dict[str, str] = {
 }
 
 
-def check_sliceability(stl_path: Path, layers: int = 16) -> bool:
+def check_sliceability(stl_path: Path, layers: int = 20) -> bool:
     """Verify binary STL loads cleanly as a valid watertight volume and slices into closed
     non-zero-area 2D contour loops across Z layers (slicer manifold-contour check)."""
     m = trimesh.load(str(stl_path), force="mesh")
@@ -97,10 +97,25 @@ def check_sliceability(stl_path: Path, layers: int = 16) -> bool:
         loops = p2d.discrete
         if not loops:
             continue
-        all_closed = all(len(lp) >= 4 and np.linalg.norm(lp[0] - lp[-1]) < 1e-4 for lp in loops)
+        # Closure *and* non-zero area. A degenerate loop can be closed while
+        # enclosing nothing, which is not a sliceable contour; the docstring
+        # claimed the area check but only closure was verified.
+        all_closed = all(
+            len(lp) >= 4
+            and np.linalg.norm(lp[0] - lp[-1]) < 1e-4
+            and abs(_polygon_area(lp)) > 1e-9
+            for lp in loops
+        )
         if all_closed:
             ok_layers += 1
     return ok_layers >= layers - 1
+
+
+def _polygon_area(loop: np.ndarray) -> float:
+    """Signed shoelace area of a closed 2D loop."""
+    x = loop[:, 0]
+    y = loop[:, 1]
+    return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
 
 
 def verify_mcp_end_to_end() -> Dict[str, Any]:
@@ -133,14 +148,35 @@ def verify_mcp_end_to_end() -> Dict[str, Any]:
         ]
         inp = "\n".join(json.dumps(r) for r in reqs) + "\n"
         r = subprocess.run([str(MCP_BIN)], input=inp, capture_output=True, text=True, check=True)
-        resps = [json.loads(ln) for ln in r.stdout.splitlines() if ln.strip()]
-        assert len(resps) == len(reqs), f"expected {len(reqs)} MCP responses, got {len(resps)}"
-        schema_toks = len(ENC.encode(json.dumps(resps[1]["result"]["tools"])))
+        # Keep only responses that carry an id. An MCP server may emit
+        # server-initiated notifications (log records, progress) at any time, and
+        # they have no id -- indexing the raw stdout line list shifted every
+        # subsequent resps[N] lookup onto the wrong message, so a single async
+        # notification made the rollback and export checks read the wrong reply.
+        resps = []
+        notifications = 0
+        for ln in r.stdout.splitlines():
+            if not ln.strip():
+                continue
+            msg = json.loads(ln)
+            if isinstance(msg, dict) and msg.get("id") is not None:
+                resps.append(msg)
+            else:
+                notifications += 1
+        assert len(resps) == len(reqs), (
+            f"expected {len(reqs)} MCP responses, got {len(resps)} "
+            f"(plus {notifications} id-less notification lines)"
+        )
+        by_id = {resp["id"]: resp for resp in resps}
+        # ensure_ascii=False: the default escapes every non-ASCII character to
+        # \uXXXX, which measures a payload no client sends and inflates the count
+        # the <800-token gate is built on.
+        schema_toks = len(ENC.encode(json.dumps(by_id[2]["result"]["tools"], ensure_ascii=False)))
         assert schema_toks < 800, f"MCP schema {schema_toks} >= 800 tokens"
         for resp in resps[2:]:
             assert not resp["result"].get("isError", False), f"MCP error: {resp}"
         # Verify rollback restored vol=8.000
-        assert "vol=8.000" in resps[5]["result"]["content"][0]["text"], resps[5]
+        assert "vol=8.000" in by_id[6]["result"]["content"][0]["text"], by_id[6]
         # Verify exported GLB matches reference
         vr = verify_mesh(out_glb, REF_DIR / "beveled_enclosure.glb", check_blender=True)
         assert vr.passed, f"MCP export failed verify: {vr.fail_reasons}"
