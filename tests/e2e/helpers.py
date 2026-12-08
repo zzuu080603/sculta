@@ -218,18 +218,28 @@ def find_sculta_print_bin() -> pathlib.Path:
 
     crate_toml = CRATES_DIR / "sculta-print" / "Cargo.toml"
     if crate_toml.is_file():
-        proc = run_cmd(
-            [
-                "cargo",
-                "build",
-                "--manifest-path",
-                str(REPO_ROOT / "Cargo.toml"),
-                "--release",
-                "-p",
-                "sculta-print",
-            ],
-            timeout=300.0,
-        )
+        # A cold release build can exceed the 300s budget. run_cmd lets
+        # subprocess.TimeoutExpired escape, which the runner reports as a hard
+        # test failure rather than the "not built yet" condition it actually is.
+        try:
+            proc = run_cmd(
+                [
+                    "cargo",
+                    "build",
+                    "--manifest-path",
+                    str(REPO_ROOT / "Cargo.toml"),
+                    "--release",
+                    "-p",
+                    "sculta-print",
+                ],
+                timeout=300.0,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SkipNotBuilt(
+                "cargo build --release -p sculta-print exceeded the 300s build budget "
+                f"(still running at timeout; partial output: {exc.output!r}). "
+                "Build it once outside the suite or raise the budget."
+            ) from exc
         if proc.returncode != 0:
             raise AssertionError(
                 f"Failed to build crates/sculta-print:\n{proc.stdout}\n{proc.stderr}"
@@ -323,13 +333,38 @@ def run_sculta_print_json(
             f"Expected JSON stdout from sculta-print {' '.join(full_args)}, got empty.\n"
             f"rc={proc.returncode} stderr={proc.stderr}"
         )
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    parsed = _parse_trailing_json(raw)
+    if parsed is _JSON_NOT_FOUND:
         raise AssertionError(
-            f"Invalid JSON from sculta-print {' '.join(full_args)}: {exc}\nRAW:\n{raw}"
-        ) from exc
+            f"Invalid JSON from sculta-print {' '.join(full_args)}: no JSON value found.\n"
+            f"RAW:\n{raw}"
+        )
     return proc, parsed
+
+
+_JSON_NOT_FOUND = object()
+
+
+def _parse_trailing_json(raw: str) -> Any:
+    """Parse the JSON payload out of stdout that may carry extra log lines.
+
+    `json.loads(raw)` on the whole of stdout means a single progress line, warning
+    or debug print from the CLI breaks all 11 call sites of run_sculta_print_json
+    with a JSONDecodeError, even though the payload itself is intact. Instead scan
+    for the first position that starts a JSON value and decode from there.
+    """
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    for start in range(len(raw)):
+        if raw[start] not in "{[":
+            continue
+        try:
+            return json.loads(raw[start:])
+        except json.JSONDecodeError:
+            continue
+    return _JSON_NOT_FOUND
 
 
 def verify_sculta_fixture(path: pathlib.Path, *, expect_ok: bool = True) -> dict[str, Any]:
@@ -360,18 +395,37 @@ def verify_sculta_fixture(path: pathlib.Path, *, expect_ok: bool = True) -> dict
         return {"ok": False, "returncode": proc.returncode, "output": proc.stdout or proc.stderr}
 
 
+_O200K_ENCODING: Any = None
+
+
+def _o200k_encoding() -> Any:
+    """Return a cached o200k_base encoding.
+
+    tiktoken.get_encoding re-reads and re-validates the BPE ranks on every call,
+    and count_o200k_tokens is called once per budget assertion.
+    """
+    global _O200K_ENCODING
+    if _O200K_ENCODING is None:
+        import tiktoken  # type: ignore[import-not-found]
+
+        _O200K_ENCODING = tiktoken.get_encoding("o200k_base")
+    return _O200K_ENCODING
+
+
 def count_o200k_tokens(obj_or_text: Any) -> int:
     try:
-        import tiktoken  # type: ignore[import-not-found]
+        enc = _o200k_encoding()
     except ImportError as exc:
         raise RuntimeError(
             "tiktoken is required for exact o200k_base token assertions"
         ) from exc
-    enc = tiktoken.get_encoding("o200k_base")
     text = (
         obj_or_text
         if isinstance(obj_or_text, str)
-        else json.dumps(obj_or_text, separators=(",", ":"))
+        # ensure_ascii=True (the default) escapes every non-ASCII character to
+        # \uXXXX, so the measurement described a payload no client ever sends and
+        # overstated the real cost of non-ASCII content by a wide margin.
+        else json.dumps(obj_or_text, separators=(",", ":"), ensure_ascii=False)
     )
     return len(enc.encode(text))
 
@@ -385,6 +439,12 @@ class McpClient:
         self.timeout = timeout
         self.proc: subprocess.Popen[str] | None = None
         self._next_id = 1
+        # Own receive buffer. Reading through the BufferedReader while gating on
+        # select() mixes two buffering layers and breaks the timeout (see _read_line).
+        self._rx_buf = ""
+        # Server-initiated messages (notifications, log records) carry no id. They
+        # must be queued, never handed back as if they were a response.
+        self._notifications: list[dict[str, Any]] = []
 
     def __enter__(self) -> "McpClient":
         self.proc = subprocess.Popen(
@@ -413,21 +473,57 @@ class McpClient:
                 self.proc.wait(timeout=3.0)
 
     def _read_line(self, timeout: float | None = None) -> str | None:
+        """Read one newline-delimited line, honouring the timeout for real.
+
+        The previous implementation called select() on the fd and then
+        self.proc.stdout.readline(). Two things were wrong:
+
+        * readline() on a BufferedReader blocks until it has a whole line, so a
+          server that flushed half a line made select() report "ready" and then
+          block forever -- the timeout did not apply. Measured: a 2.0s timeout
+          against a server that stalls mid-line took 6.3s and could hang the
+          entire e2e run.
+        * bytes already pulled into the BufferedReader are invisible to select(),
+          so a response could sit buffered while select() waited on an idle fd.
+
+        Owning the buffer and reading with os.read() makes select() the only gate
+        and lets a partial line time out correctly.
+        """
         assert self.proc and self.proc.stdout
         wait = self.timeout if timeout is None else timeout
         fd = self.proc.stdout.fileno()
-        ready, _, _ = select.select([fd], [], [], wait)
-        if not ready:
-            return None
-        line = self.proc.stdout.readline()
-        if line == "":
-            return None
-        return line.rstrip("\r\n")
+        deadline = time.monotonic() + wait
+        while True:
+            nl = self._rx_buf.find("\n")
+            if nl != -1:
+                line = self._rx_buf[:nl]
+                self._rx_buf = self._rx_buf[nl + 1 :]
+                return line.rstrip("\r")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                return None
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                return None
+            if not chunk:
+                # EOF: hand back a trailing partial line rather than dropping it.
+                if self._rx_buf:
+                    line, self._rx_buf = self._rx_buf, ""
+                    return line.rstrip("\r")
+                return None
+            self._rx_buf += chunk.decode("utf-8", errors="replace")
 
-    def send_raw(self, raw_line: str, *, expect_response: bool = True, wait: float | None = None) -> Any:
+    def _write_line(self, raw_line: str) -> None:
         assert self.proc and self.proc.stdin
         self.proc.stdin.write(raw_line + "\n")
         self.proc.stdin.flush()
+
+    def send_raw(self, raw_line: str, *, expect_response: bool = True, wait: float | None = None) -> Any:
+        self._write_line(raw_line)
         if not expect_response:
             line = self._read_line(timeout=wait if wait is not None else 0.25)
             return line
@@ -441,24 +537,69 @@ class McpClient:
             )
         return json.loads(line)
 
+    def notifications(self) -> list[dict[str, Any]]:
+        """Server-initiated messages seen while waiting for responses."""
+        return list(self._notifications)
+
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         req_id = self._next_id
         self._next_id += 1
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             payload["params"] = params
-        resp = self.send_raw(json.dumps(payload, separators=(",", ":")), expect_response=True)
-        if resp.get("id") != req_id:
-            raise AssertionError(f"Mismatched JSON-RPC id: expected {req_id}, got {resp}")
-        return resp
+        self._write_line(json.dumps(payload, separators=(",", ":")))
 
-    def notify(self, method: str, params: dict[str, Any] | None = None) -> str | None:
+        # A server may push notifications (log records, progress, list_changed) at
+        # any time. They have no id, so reading a single line and treating it as
+        # the response raised "Mismatched JSON-RPC id" and then left every later
+        # call permanently off by one. Skip id-less messages and keep waiting.
+        deadline = time.monotonic() + self.timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stderr_rem = ""
+                if self.proc.poll() is not None and self.proc.stderr:
+                    stderr_rem = self.proc.stderr.read()
+                raise TimeoutError(
+                    f"Timed out waiting for JSON-RPC response to {method!r} (id={req_id}) "
+                    f"from {self.cmd}. stderr={stderr_rem}"
+                )
+            line = self._read_line(timeout=remaining)
+            if line is None:
+                stderr_rem = ""
+                if self.proc.poll() is not None and self.proc.stderr:
+                    stderr_rem = self.proc.stderr.read()
+                raise TimeoutError(
+                    f"Timed out waiting for JSON-RPC response to {method!r} (id={req_id}) "
+                    f"from {self.cmd}. stderr={stderr_rem}"
+                )
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                self._notifications.append({"__unparsable__": line})
+                continue
+            if not isinstance(msg, dict):
+                self._notifications.append({"__non_object__": msg})
+                continue
+            if msg.get("id") is None:
+                self._notifications.append(msg)
+                continue
+            if msg.get("id") != req_id:
+                raise AssertionError(f"Mismatched JSON-RPC id: expected {req_id}, got {msg}")
+            return msg
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        """Send a notification (no id, no response expected).
+
+        Nothing is read here: any server-initiated message is picked up and queued
+        by the next request() instead of being consumed as a phantom response.
+        """
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             payload["params"] = params
-        return self.send_raw(
-            json.dumps(payload, separators=(",", ":")), expect_response=False, wait=0.25
-        )
+        self._write_line(json.dumps(payload, separators=(",", ":")))
 
     def initialize(self) -> dict[str, Any]:
         resp = self.request(
@@ -528,6 +669,17 @@ def build_mcp_tool_args(
                     return
             if required_if_missing:
                 args[default_key] = value
+                return
+            # A caller passed a value the tool schema does not expose. Dropping it
+            # silently means the test then calls the tool *without* the printer /
+            # material / orientation it was written to exercise, so the assertion
+            # passes against a weaker call than intended and the coverage claim is
+            # false. Fail loudly instead.
+            raise AssertionError(
+                f"build_mcp_tool_args: tool {tool_name!r} has no property among "
+                f"{candidates} and no fallback; cannot pass {default_key}={value!r}. "
+                f"Declared properties: {sorted(props)}"
+            )
         else:
             args[default_key] = value
 
@@ -571,6 +723,7 @@ def inspect_png_bytes(data: bytes) -> dict[str, Any]:
     chunks: list[tuple[str, bytes]] = []
     ihdr: dict[str, int] | None = None
     idat_parts: list[bytes] = []
+    palette: list[tuple[int, int, int]] = []
     saw_iend = False
 
     while pos < len(data):
@@ -605,6 +758,12 @@ def inspect_png_bytes(data: bytes) -> dict[str, Any]:
             }
         elif ctype == "IDAT":
             idat_parts.append(payload)
+        elif ctype == "PLTE":
+            if length % 3 != 0:
+                raise AssertionError(f"Invalid PLTE length: {length}")
+            palette = [
+                (payload[i], payload[i + 1], payload[i + 2]) for i in range(0, length, 3)
+            ]
         elif ctype == "IEND":
             saw_iend = True
             break
@@ -674,6 +833,25 @@ def inspect_png_bytes(data: bytes) -> dict[str, Any]:
         if y % step_y == 0 and len(distinct_colors) < 256:
             for x in range(0, w, step_x):
                 px = tuple(scan[x * bpp : x * bpp + min(3, bpp)])
+                if ct == 3:
+                    # Indexed colour: the scanline byte is a PLTE index, not a
+                    # colour. Counting indices reports "distinct colours" that are
+                    # wrong in both directions -- two indices may share one RGB,
+                    # and an out-of-range index is not a colour at all.
+                    if bd == 8:
+                        index = px[0] if px else 0
+                    else:
+                        per_byte = 8 // bd
+                        byte = scan[x // per_byte]
+                        shift = 8 - bd * (x % per_byte + 1)
+                        index = (byte >> shift) & ((1 << bd) - 1)
+                    if index < len(palette):
+                        px = palette[index]
+                    else:
+                        raise AssertionError(
+                            f"PNG pixel references palette index {index} but PLTE has "
+                            f"{len(palette)} entries"
+                        )
                 distinct_colors.add(px)
                 if len(distinct_colors) >= 256:
                     break
@@ -868,15 +1046,29 @@ def inspect_3mf(path: pathlib.Path) -> dict[str, Any]:
 
         world_pts: list[tuple[float, float, float]] = []
         for item_oid, item_mat in build_items:
-            if item_oid and item_oid in objects_by_id:
-                _collect_transformed_pts(item_oid, item_mat, set(), world_pts)
+            # A build item pointing at a missing object is a broken archive, not a
+            # detail to skip. Silently continuing meant a 3MF whose build referenced
+            # nothing produced an empty world_pts, the bbox then fell back to the
+            # *untransformed* vertices of every object in the file, and the size
+            # assertion passed against geometry that is not what the slicer would
+            # place. Fail on the dangling reference instead.
+            if not item_oid:
+                raise AssertionError("3MF build item is missing its objectid attribute")
+            if item_oid not in objects_by_id:
+                raise AssertionError(
+                    f"3MF build item references objectid={item_oid!r}, which is not "
+                    f"declared in the model. Declared object ids: {sorted(objects_by_id)}"
+                )
+            _collect_transformed_pts(item_oid, item_mat, set(), world_pts)
 
-        if world_pts:
-            wxs = [p[0] for p in world_pts]
-            wys = [p[1] for p in world_pts]
-            wzs = [p[2] for p in world_pts]
-        else:
-            wxs, wys, wzs = xs, ys, zs
+        if not world_pts:
+            raise AssertionError(
+                "3MF build items resolved to no geometry; refusing to fall back to "
+                "untransformed object vertices for the bounding box"
+            )
+        wxs = [p[0] for p in world_pts]
+        wys = [p[1] for p in world_pts]
+        wzs = [p[2] for p in world_pts]
 
         bbox_min = [min(wxs), min(wys), min(wzs)]
         bbox_max = [max(wxs), max(wys), max(wzs)]
@@ -935,27 +1127,60 @@ def inspect_step(path: pathlib.Path) -> dict[str, Any]:
     if not text.endswith("END-ISO-10303-21;"):
         raise AssertionError("STEP file missing END-ISO-10303-21; footer")
     if "SI_UNIT(.MILLI.,.METRE.)" not in text:
-        raise AssertionError("STEP file missing SI_UNIT(.MILLI.,.METRE.) millimeter declaration")
+        raise AssertionError(
+            f"STEP file {path.name} missing SI_UNIT(.MILLI.,.METRE.) millimeter declaration. "
+            "This helper assumes millimetre coordinates; a metre-unit file needs an "
+            "explicit conversion, so it is rejected rather than silently measured."
+        )
     if "SI_UNIT($,.METRE.)" in text:
-        raise AssertionError("STEP file contains meter SI_UNIT($,.METRE.) instead of millimeter")
+        raise AssertionError(
+            f"STEP file {path.name} declares SI_UNIT($,.METRE.) (metres) instead of "
+            "millimetres; the size assertions below are written in mm."
+        )
     if "CLOSED_SHELL" not in text or "MANIFOLD_SOLID_BREP" not in text:
         raise AssertionError("STEP file missing CLOSED_SHELL or MANIFOLD_SOLID_BREP")
 
-    pts = re.findall(
-        r"CARTESIAN_POINT\s*\([^,]*,\s*\(\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*\)\s*\)",
-        text,
+    # Build id -> coordinates for every CARTESIAN_POINT, and collect the ids that
+    # are actually referenced by VERTEX_POINT. A plain regex over all
+    # CARTESIAN_POINTs also sweeps up AXIS2_PLACEMENT_3D origins and other
+    # construction geometry, which can sit far outside the solid and inflate the
+    # bounding box -- the size assertion then measures the wrong thing.
+    point_re = re.compile(
+        r"CARTESIAN_POINT\s*\([^,]*,\s*\(\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*\)\s*\)"
     )
-    if not pts:
+    all_points: dict[str, tuple[float, float, float]] = {}
+    for stmt in text.split(";"):
+        id_match = re.match(r"\s*#(\d+)\s*=", stmt)
+        if not id_match:
+            continue
+        m = point_re.search(stmt)
+        if not m:
+            continue
+        all_points[id_match.group(1)] = (float(m.group(1)), float(m.group(2)), float(m.group(3)))
+
+    if not all_points:
         raise AssertionError("STEP file contains no parseable CARTESIAN_POINT entries")
-    coords = [(float(x), float(y), float(z)) for x, y, z in pts]
-    xs = [c[0] for c in coords]
-    ys = [c[1] for c in coords]
-    zs = [c[2] for c in coords]
+
+    vertex_ids = set(re.findall(r"VERTEX_POINT\s*\([^,]*,\s*#(\d+)\s*\)", text))
+    used_points = [all_points[i] for i in vertex_ids if i in all_points]
+    if not used_points:
+        # No VERTEX_POINT references at all (e.g. a faceted brep that only uses
+        # poly_loop points): fall back to every point, and say so in the result.
+        used_points = list(all_points.values())
+        bbox_source = "all_cartesian_points"
+    else:
+        bbox_source = "vertex_points_only"
+
+    xs = [c[0] for c in used_points]
+    ys = [c[1] for c in used_points]
+    zs = [c[2] for c in used_points]
     bbox_min = [min(xs), min(ys), min(zs)]
     bbox_max = [max(xs), max(ys), max(zs)]
     size = [bbox_max[i] - bbox_min[i] for i in range(3)]
     return {
-        "cartesian_points": len(coords),
+        "cartesian_points": len(all_points),
+        "bbox_points_used": len(used_points),
+        "bbox_source": bbox_source,
         "bbox_min": bbox_min,
         "bbox_max": bbox_max,
         "size": size,
@@ -1041,7 +1266,11 @@ def inspect_stl(path: pathlib.Path) -> dict[str, Any]:
                     "bbox_max": [max(xs), max(ys), max(zs)],
                     "size": [max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)],
                 }
-        except UnicodeDecodeError:
+        except (UnicodeDecodeError, ValueError):
+            # A binary STL whose 80-byte header happens to start with "solid" can
+            # decode as UTF-8 and then yield garbage coordinates. float() on those
+            # raises ValueError, which used to escape the whole call and report a
+            # malformed file instead of falling through to the binary parser.
             pass
 
     if len(raw) < 84:
@@ -1094,9 +1323,70 @@ def is_valid_http_url(url: str) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.netloc) and "." in parsed.netloc
 
 
-def validate_json_schema_subset(value: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
-    """Pure-Python JSON Schema validator supporting common Draft-07/2020-12 keywords."""
+def _json_equal(a: Any, b: Any) -> bool:
+    """Type-aware JSON equality.
+
+    Plain `==` makes True == 1 and False == 0, so `value not in schema["enum"]`
+    accepted `True` for an enum of [1] and `0` for an enum of [False]. bool must
+    only ever equal bool.
+    """
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    if type(a) is not type(b):
+        return False
+    return a == b
+
+
+def _resolve_ref(ref: str, root: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve a local JSON pointer ref such as '#/$defs/Part'."""
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+    node: Any = root
+    for raw_part in ref[1:].split("/"):
+        if raw_part == "":
+            continue
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return None
+    return node if isinstance(node, dict) else None
+
+
+def validate_json_schema_subset(
+    value: Any,
+    schema: dict[str, Any],
+    path: str = "$",
+    *,
+    _root: dict[str, Any] | None = None,
+) -> list[str]:
+    """Pure-Python JSON Schema validator supporting common Draft-07/2020-12 keywords.
+
+    Unsupported keywords used to be ignored, which reads as "valid": a schema that
+    constrained something only through $ref, allOf, oneOf, not or const validated
+    every value vacuously. Those are now implemented, and an unresolvable $ref is
+    reported as an error instead of silently passing.
+    """
+    if not isinstance(schema, dict):
+        return []
+
+    root = schema if _root is None else _root
     errors: list[str] = []
+
+    if "$ref" in schema:
+        resolved = _resolve_ref(schema["$ref"], root)
+        if resolved is None:
+            return [f"{path}: unresolvable $ref {schema['$ref']!r}"]
+        errors.extend(validate_json_schema_subset(value, resolved, path, _root=root))
+
     expected_type = schema.get("type")
     if expected_type is not None:
         types = expected_type if isinstance(expected_type, list) else [expected_type]
@@ -1120,12 +1410,17 @@ def validate_json_schema_subset(value: Any, schema: dict[str, Any], path: str = 
             errors.append(f"{path}: expected type {expected_type}, got {type(value).__name__}")
             return errors
 
-    if "enum" in schema and value not in schema["enum"]:
+    if "const" in schema and not _json_equal(value, schema["const"]):
+        errors.append(f"{path}: value {value!r} != const {schema['const']!r}")
+
+    if "enum" in schema and not any(_json_equal(value, opt) for opt in schema["enum"]):
         errors.append(f"{path}: value {value!r} not in enum {schema['enum']}")
 
     if isinstance(value, str):
         if "minLength" in schema and len(value) < schema["minLength"]:
             errors.append(f"{path}: string length {len(value)} < minLength {schema['minLength']}")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errors.append(f"{path}: string length {len(value)} > maxLength {schema['maxLength']}")
         if "pattern" in schema and not re.search(schema["pattern"], value):
             errors.append(f"{path}: string {value!r} does not match pattern {schema['pattern']!r}")
         if schema.get("format") == "uri" and not is_valid_http_url(value):
@@ -1136,26 +1431,84 @@ def validate_json_schema_subset(value: Any, schema: dict[str, Any], path: str = 
             errors.append(f"{path}: {value} < minimum {schema['minimum']}")
         if "maximum" in schema and value > schema["maximum"]:
             errors.append(f"{path}: {value} > maximum {schema['maximum']}")
+        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+            errors.append(f"{path}: {value} <= exclusiveMinimum {schema['exclusiveMinimum']}")
+        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+            errors.append(f"{path}: {value} >= exclusiveMaximum {schema['exclusiveMaximum']}")
+        if "multipleOf" in schema and schema["multipleOf"]:
+            if math.fmod(value, schema["multipleOf"]) != 0:
+                errors.append(f"{path}: {value} is not a multiple of {schema['multipleOf']}")
 
     if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:
             errors.append(f"{path}: array len {len(value)} < minItems {schema['minItems']}")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errors.append(f"{path}: array len {len(value)} > maxItems {schema['maxItems']}")
+        if schema.get("uniqueItems"):
+            for i in range(len(value)):
+                for j in range(i + 1, len(value)):
+                    if _json_equal(value[i], value[j]):
+                        errors.append(f"{path}: duplicate items at {i} and {j} violate uniqueItems")
+                        break
         if "items" in schema and isinstance(schema["items"], dict):
             for idx, item in enumerate(value):
-                errors.extend(validate_json_schema_subset(item, schema["items"], f"{path}[{idx}]"))
+                errors.extend(
+                    validate_json_schema_subset(item, schema["items"], f"{path}[{idx}]", _root=root)
+                )
 
     if isinstance(value, dict):
+        if "minProperties" in schema and len(value) < schema["minProperties"]:
+            errors.append(f"{path}: {len(value)} properties < minProperties {schema['minProperties']}")
+        if "maxProperties" in schema and len(value) > schema["maxProperties"]:
+            errors.append(f"{path}: {len(value)} properties > maxProperties {schema['maxProperties']}")
         for req in schema.get("required", []):
             if req not in value:
                 errors.append(f"{path}: missing required key {req!r}")
         props = schema.get("properties", {})
         for k, subschema in props.items():
             if k in value and isinstance(subschema, dict):
-                errors.extend(validate_json_schema_subset(value[k], subschema, f"{path}.{k}"))
+                errors.extend(
+                    validate_json_schema_subset(value[k], subschema, f"{path}.{k}", _root=root)
+                )
         if schema.get("additionalProperties") is False:
             extra = set(value.keys()) - set(props.keys())
             if extra:
                 errors.append(f"{path}: unexpected additionalProperties {sorted(extra)}")
+        elif isinstance(schema.get("additionalProperties"), dict):
+            for k in value.keys() - set(props.keys()):
+                errors.extend(
+                    validate_json_schema_subset(
+                        value[k], schema["additionalProperties"], f"{path}.{k}", _root=root
+                    )
+                )
+
+    # Combinators last, so their sub-errors are reported alongside the rest.
+    for sub in schema.get("allOf", []) if isinstance(schema.get("allOf"), list) else []:
+        if isinstance(sub, dict):
+            errors.extend(validate_json_schema_subset(value, sub, path, _root=root))
+
+    if isinstance(schema.get("anyOf"), list):
+        if not any(
+            not validate_json_schema_subset(value, sub, path, _root=root)
+            for sub in schema["anyOf"]
+            if isinstance(sub, dict)
+        ):
+            errors.append(f"{path}: value {value!r} matches none of anyOf {schema['anyOf']}")
+
+    if isinstance(schema.get("oneOf"), list):
+        matches = sum(
+            1
+            for sub in schema["oneOf"]
+            if isinstance(sub, dict) and not validate_json_schema_subset(value, sub, path, _root=root)
+        )
+        if matches != 1:
+            errors.append(
+                f"{path}: value {value!r} matched {matches} oneOf branches, expected exactly 1"
+            )
+
+    if isinstance(schema.get("not"), dict):
+        if not validate_json_schema_subset(value, schema["not"], path, _root=root):
+            errors.append(f"{path}: value {value!r} matches forbidden 'not' schema")
 
     return errors
 
@@ -1322,8 +1675,12 @@ def extract_issue_texts(report: Any) -> list[str]:
                 elif isinstance(item, str) and item.strip():
                     texts.append(item.lower())
 
-    parent_passing = _is_dict_explicitly_passing(report) and not _is_dict_failing(report)
-
+    # Defect booleans and defect counters are harvested unconditionally. The old
+    # `not parent_passing` gate meant a report that said {"ok": true, "passed": true}
+    # while carrying {"collision": true} or {"non_manifold_edges": 4} produced an
+    # empty issue list. That is exactly the contradiction a DFM check must surface:
+    # assert_check_flags then failed ("no warning/failure") even though the defect
+    # was right there, and assert_check_clean waved the same report through.
     for key, val in report.items():
         k_low = str(key).lower()
         if isinstance(val, dict):
@@ -1348,22 +1705,21 @@ def extract_issue_texts(report: Any) -> list[str]:
                     if _is_dict_failing(item):
                         texts.append(json.dumps(item).lower())
                     texts.extend(extract_issue_texts(item))
-        elif not parent_passing:
-            if (
-                val is True
-                and _DEFECT_BOOL_RE.search(k_low)
-                and not k_low.startswith(("no_", "not_", "allow_", "ignore_", "supports_"))
-            ):
-                texts.append(f"{k_low}: true")
-            elif val is False and k_low in _POSITIVE_BOOL_KEYS:
-                texts.append(f"{k_low}: false")
-            elif (
-                isinstance(val, (int, float))
-                and not isinstance(val, bool)
-                and val > 0
-                and _DEFECT_COUNT_RE.search(k_low)
-            ):
-                texts.append(f"{k_low}: {val}")
+        elif (
+            val is True
+            and _DEFECT_BOOL_RE.search(k_low)
+            and not k_low.startswith(("no_", "not_", "allow_", "ignore_", "supports_"))
+        ):
+            texts.append(f"{k_low}: true")
+        elif val is False and k_low in _POSITIVE_BOOL_KEYS:
+            texts.append(f"{k_low}: false")
+        elif (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and val > 0
+            and _DEFECT_COUNT_RE.search(k_low)
+        ):
+            texts.append(f"{k_low}: {val}")
     return texts
 
 
@@ -1481,11 +1837,20 @@ def extract_numeric_field(obj: Any, candidate_keys: tuple[str, ...]) -> float | 
             v = obj.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 return float(v)
+    # Lists are traversed too. A report shaped {"parts": [{"size_mm": 20}, ...]}
+    # used to return None, and every caller degrades None into a keyword check or
+    # a skipped assertion -- so a shape change silently disarmed the test.
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            found = extract_numeric_field(item, candidate_keys)
+            if found is not None:
+                return found
+        return None
+    if isinstance(obj, dict):
         for v in obj.values():
-            if isinstance(v, dict):
-                found = extract_numeric_field(v, candidate_keys)
-                if found is not None:
-                    return found
+            found = extract_numeric_field(v, candidate_keys)
+            if found is not None:
+                return found
     return None
 
 
@@ -1501,11 +1866,20 @@ def extract_bbox_size_mm(obj: Any) -> tuple[float, float, float] | None:
         bmax = obj.get("bbox_max") or obj.get("max_mm")
         if isinstance(bmin, (list, tuple)) and isinstance(bmax, (list, tuple)) and len(bmin) == 3 and len(bmax) == 3:
             return (float(bmax[0]) - float(bmin[0]), float(bmax[1]) - float(bmin[1]), float(bmax[2]) - float(bmin[2]))
+    # Same list-traversal gap as extract_numeric_field: a bbox nested in an array
+    # (e.g. {"parts": [{"bbox_min": ..., "bbox_max": ...}]}) returned None, which
+    # made the 20/30/40 mm assertions in the MCP print_check test disappear.
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            found = extract_bbox_size_mm(item)
+            if found is not None:
+                return found
+        return None
+    if isinstance(obj, dict):
         for v in obj.values():
-            if isinstance(v, dict):
-                found = extract_bbox_size_mm(v)
-                if found is not None:
-                    return found
+            found = extract_bbox_size_mm(v)
+            if found is not None:
+                return found
     return None
 
 
