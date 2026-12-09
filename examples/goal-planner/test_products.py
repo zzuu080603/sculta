@@ -105,7 +105,9 @@ class NativeGoals(unittest.TestCase):
 
     def test_published_example_and_recipe_as_a_dependency(self):
         sample = re.search(r"```json\n(.*?)\n```", (HERE / "README.md").read_text(), re.S)
-        self.artifact(self.achieve(**json.loads(sample[1])), "poster")
+        if sample is None:
+            self.fail("README.md has no ```json example block to publish")
+        self.artifact(self.achieve(**json.loads(sample.group(1))), "poster")
         recipe = HERE.parent / "rigid-stack"
         result = self.achieve(goals=["inspect_clip"], products={"inspect_clip": {
             "engine": "hullyeah", "calls": [
