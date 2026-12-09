@@ -27,14 +27,19 @@ class VerifiedStack(Stack):
                 rejected = self.directory / f"r{self.revision}"
                 self.revision, self.config, self.files, self.logs, self.clip = previous
                 self.loaded = None
-                shutil.rmtree(rejected)
+                # ignore_errors so cleanup cannot replace the exception that
+                # explains why the extra evidence check rejected the revision.
+                shutil.rmtree(rejected, ignore_errors=True)
             raise
 
     def receipt(self, built):
         result = super().receipt(built)
         checks = verify_asset(self.directory, self.files)
-        for frame, relative in self.files["previews"].items():
-            verify_preview(self.directory / relative, self.logs["render"][frame])
+        logs = self.logs.get("render", {})
+        for frame, relative in self.files.get("previews", {}).items():
+            if frame not in logs:
+                raise ValueError(f"no render log recorded for preview frame {frame}")
+            verify_preview(self.directory / relative, logs[frame])
         return {**result, "directory": str(self.directory), "verified": checks}
 
 
@@ -148,12 +153,17 @@ class Operations(Stack):
             else:
                 raise ValueError(f"unknown action {method}")
         except Exception:
-            shutil.rmtree(folder)
+            shutil.rmtree(folder, ignore_errors=True)
             self.loaded = None
             raise
         if graph is not None:
             self.product_state = graph.definitions, graph.inputs, graph.cache
-        self.config, self.files, self.clip = sources, files, job.clip
+        # plan() stores the per-request azimuth/frames in sources so that
+        # make_preview can read them. They are request arguments, not session
+        # state: publishing them as config made the next request that omits
+        # them silently inherit the previous values.
+        self.config = {k: v for k, v in sources.items() if k not in ("azimuth", "frames")}
+        self.files, self.clip = files, job.clip
         self.revision += 1
         return {**result, "revision": self.revision}
 
@@ -175,7 +185,10 @@ class Request:
         self.steps += 1
         if self.steps > 128:
             raise ValueError("program exceeded 128 operations")
-        if goal not in ("preview", "scene_preview") and args:
+        if goal in ("preview", "scene_preview"):
+            if len(args) != 2:
+                raise ValueError(f"{goal} takes azimuth and frame")
+        elif args:
             raise ValueError(f"{goal} takes no arguments")
         if goal in self.files:
             return
@@ -208,8 +221,11 @@ class Request:
             raise ConditioningError("conditioning preference must start with a Hullyeah pipe")
         try:
             engine.call("eval", code=f'asset = load("{self.files["cad"]}") {condition}', strict=True)
-        except ValueError as error:
-            raise ConditioningError(str(error)) from error
+        except Exception as error:
+            # plan() retries with the default condition only on
+            # ConditioningError, so anything else from the conditioning step
+            # skipped the repair path entirely.
+            raise ConditioningError(f"{type(error).__name__}: {error}") from error
         engine.call("export", path=path)
         self.files["visual"] = path
 
@@ -221,7 +237,12 @@ class Request:
         engine.call("eval", code=f'assembly = load("{self.files["visual"]}")\n{motion_source}',
                     strict=True, out=[motion])
         root = self.stack.directory
-        self.clip = bind_clip(root / self.files["visual"], root / motion, root / output)
+        try:
+            self.clip = bind_clip(root / self.files["visual"], root / motion, root / output)
+        except ValueError as error:
+            # Same reason as make_visual: a bind failure caused by a bad
+            # preferred_condition has to reach plan()'s repair path.
+            raise ConditioningError(f"could not bind the baked rigid clip: {error}") from error
         published = dict(self.files, motion=motion, animated=output)
         self.checks = verify_asset(root, published)
         self.files.update(published)
@@ -321,7 +342,10 @@ class Request:
             if isinstance(expr, ast.Constant) and type(expr.value) in (int, float, str):
                 return expr.value
             if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub):
-                return -value(expr.operand)
+                operand = value(expr.operand)
+                if type(operand) not in (int, float):
+                    raise ValueError("expected a numeric literal after '-'")
+                return -operand
             if isinstance(expr, ast.Name) and expr.id in variables:
                 return variables[expr.id]
             raise ValueError("expected a literal or loop variable")
