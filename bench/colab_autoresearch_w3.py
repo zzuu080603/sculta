@@ -146,16 +146,29 @@ def extract_vol(stdout: str) -> Optional[float]:
 
 def verify_glb_uvs_and_nonoverlap(glb_path: Path, reported_util_pct: float) -> Tuple[bool, str]:
     raw = glb_path.read_bytes()
+    if len(raw) < 28 or raw[:4] != b"glTF":
+        return False, "not a GLB"
     jlen = int.from_bytes(raw[12:16], "little")
     gltf = json.loads(raw[20:20 + jlen].decode())
     bin_start = 20 + jlen + 8
-    prim = gltf["meshes"][0]["primitives"][0]
-    if "TEXCOORD_0" not in prim["attributes"]:
+    meshes = gltf.get("meshes") or []
+    prims = (meshes[0] or {}).get("primitives") if meshes else None
+    if not prims:
+        return False, "no primitives in meshes[0]"
+    prim = prims[0]
+    if "TEXCOORD_0" not in (prim.get("attributes") or {}):
         return False, "missing TEXCOORD_0"
     uv_acc = gltf["accessors"][prim["attributes"]["TEXCOORD_0"]]
+    if uv_acc.get("componentType") != 5126 or uv_acc.get("type") != "VEC2":
+        return False, (
+            f"TEXCOORD_0 is {uv_acc.get('type')}/{uv_acc.get('componentType')}, "
+            "expected VEC2/float32"
+        )
     uv_bv = gltf["bufferViews"][uv_acc["bufferView"]]
     uv_off = bin_start + uv_bv.get("byteOffset", 0) + uv_acc.get("byteOffset", 0)
     n_verts = uv_acc["count"]
+    if uv_off + n_verts * 8 > len(raw):
+        return False, "TEXCOORD_0 accessor runs past the buffer"
     uvs = struct.unpack_from(f"<{n_verts * 2}f", raw, uv_off)
     if not all(math.isfinite(x) for x in uvs):
         return False, "non-finite UV"

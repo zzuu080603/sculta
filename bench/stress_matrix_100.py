@@ -1191,8 +1191,11 @@ def main() -> None:
                     tm_stl = verify_with_trimesh(td / "after.stl", False)
                     assert tm_stl["watertight"], f"after.stl not watertight in trimesh: {tm_stl}"
 
+                assert log_path.is_file(), f"{tc.id}: MCP --log produced no journal at {log_path}"
                 journal = [json.loads(ln) for ln in log_path.read_text().splitlines() if ln.strip()]
-                assert len(journal) == len(after_calls)
+                assert len(journal) == len(after_calls), (
+                    f"{tc.id}: journal has {len(journal)} entries for {len(after_calls)} calls"
+                )
                 if tc.inc_edit:
                     assert "stale" in res_after[1]["result"]["content"][0]["text"]
                     assert journal[1]["stale_render"] is True and journal[1]["stale_export"] is True
@@ -1202,7 +1205,10 @@ def main() -> None:
 
                 m_parts = 1
                 first_txt = res_after[0]["result"]["content"][0]["text"]
-                for tok in first_txt.splitlines()[0].split():
+                # splitlines() is [] for an empty string, so [0] raised IndexError
+                # on a response with no text content.
+                head = first_txt.splitlines()[:1]
+                for tok in (head[0].split() if head else []):
                     if tok.startswith("parts="):
                         m_parts = int(tok.split("=")[1])
 

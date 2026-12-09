@@ -388,7 +388,24 @@ def run_mcp(cmd: List[str], calls: List[Tuple[str, Dict[str, Any]]], log_path: O
     dt_ms = (time.perf_counter() - t0) * 1000.0
     if p.returncode != 0:
         raise RuntimeError(f"MCP exit {p.returncode}: {p.stderr[:500]}")
-    resps = [json.loads(ln) for ln in p.stdout.splitlines() if ln.strip()][1:]
+    # Requests carry ids 1..len(calls)+1 (1 is initialize). Slicing [1:] and then
+    # indexing by position assumed the first stdout line was always the
+    # initialize response and that no notification ever appeared, so one
+    # notification shifted every lookup onto the wrong tool call -- and one
+    # landing first made the slice drop a real response. Key by id instead.
+    by_id: Dict[Any, Dict[str, Any]] = {}
+    for ln in p.stdout.splitlines():
+        if not ln.strip():
+            continue
+        obj = json.loads(ln)
+        if isinstance(obj, dict) and "id" in obj:
+            by_id[obj["id"]] = obj
+    missing = [rid for rid in range(2, len(calls) + 2) if rid not in by_id]
+    if missing:
+        raise RuntimeError(
+            f"MCP: no response for request id(s) {missing}; got ids {sorted(by_id)}"
+        )
+    resps = [by_id[rid] for rid in range(2, len(calls) + 2)]
     return resps, dt_ms
 
 
@@ -562,7 +579,10 @@ def main() -> None:
 
                 m_parts = 1
                 first_txt = res_after[0]["result"]["content"][0]["text"]
-                for tok in first_txt.splitlines()[0].split():
+                # splitlines() is [] for an empty string, so [0] raised IndexError
+                # on a response with no text content.
+                head = first_txt.splitlines()[:1]
+                for tok in (head[0].split() if head else []):
                     if tok.startswith("parts="):
                         m_parts = int(tok.split("=")[1])
 

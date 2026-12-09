@@ -169,7 +169,21 @@ def run_mcp_session(mcp_bin: Path, calls: List[Tuple[str, Dict[str, Any]]], log_
     dt_ms = (time.perf_counter() - t0) * 1000.0
     if p.returncode != 0:
         raise RuntimeError(f"sculta-mcp failed: {p.stderr}")
-    resps = [json.loads(ln) for ln in p.stdout.splitlines() if ln.strip()][1:]
+    # See stress_matrix_scenes.run_mcp: position-based indexing breaks on any
+    # notification in the stream. Key by id and require every id to arrive.
+    by_id: Dict[Any, Dict[str, Any]] = {}
+    for ln in p.stdout.splitlines():
+        if not ln.strip():
+            continue
+        obj = json.loads(ln)
+        if isinstance(obj, dict) and "id" in obj:
+            by_id[obj["id"]] = obj
+    missing = [rid for rid in range(2, len(calls) + 2) if rid not in by_id]
+    if missing:
+        raise RuntimeError(
+            f"sculta-mcp: no response for request id(s) {missing}; got ids {sorted(by_id)}"
+        )
+    resps = [by_id[rid] for rid in range(2, len(calls) + 2)]
     return resps, dt_ms
 
 

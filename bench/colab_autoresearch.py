@@ -135,17 +135,27 @@ def run_perf_bench() -> Tuple[bool, float, str]:
 
 def parse_glb_uvs(glb_path: Path) -> Tuple[bool, float, float]:
     raw = glb_path.read_bytes()
+    if len(raw) < 28 or raw[:4] != b"glTF":
+        return False, -1.0, 2.0
     jlen = int.from_bytes(raw[12:16], "little")
     gltf = json.loads(raw[20:20 + jlen].decode())
     bin_start = 20 + jlen + 8
-    prim = gltf["meshes"][0]["primitives"][0]
-    if "TEXCOORD_0" not in prim["attributes"]:
+    meshes = gltf.get("meshes") or []
+    prims = (meshes[0] or {}).get("primitives") if meshes else None
+    if not prims:
+        return False, -1.0, 2.0
+    prim = prims[0]
+    if "TEXCOORD_0" not in (prim.get("attributes") or {}):
         return False, -1.0, 2.0
     uv_acc = gltf["accessors"][prim["attributes"]["TEXCOORD_0"]]
+    if uv_acc.get("componentType") != 5126 or uv_acc.get("type") != "VEC2":
+        return False, -1.0, 2.0
     uv_bv = gltf["bufferViews"][uv_acc["bufferView"]]
     off = bin_start + uv_bv.get("byteOffset", 0) + uv_acc.get("byteOffset", 0)
     import struct
     n_floats = uv_acc["count"] * 2
+    if off + n_floats * 4 > len(raw):
+        return False, -1.0, 2.0
     vals = struct.unpack_from(f"<{n_floats}f", raw, off)
     mn = min(vals)
     mx = max(vals)
