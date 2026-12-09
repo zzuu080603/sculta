@@ -158,12 +158,7 @@ class Operations(Stack):
             raise
         if graph is not None:
             self.product_state = graph.definitions, graph.inputs, graph.cache
-        # plan() stores the per-request azimuth/frames in sources so that
-        # make_preview can read them. They are request arguments, not session
-        # state: publishing them as config made the next request that omits
-        # them silently inherit the previous values.
-        self.config = {k: v for k, v in sources.items() if k not in ("azimuth", "frames")}
-        self.files, self.clip = files, job.clip
+        self.config, self.files, self.clip = sources, files, job.clip
         self.revision += 1
         return {**result, "revision": self.revision}
 

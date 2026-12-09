@@ -63,7 +63,14 @@ def verify(folder, before, after):
     norms = np.array(samples(doc, buf, prim["attributes"]["NORMAL"]))
     idx = doc["accessors"][prim["indices"]]
     view = doc["bufferViews"][idx["bufferView"]]
-    tris = np.frombuffer(buf, "<u4", idx["count"], view["byteOffset"]).reshape(-1, 3)
+    # glTF allows indices as UNSIGNED_BYTE / UNSIGNED_SHORT / UNSIGNED_INT.
+    # Decoding every mesh as "<u4" turned 16-bit indices into garbage
+    # triangles, and the accessor's own byteOffset was ignored.
+    dtype = {5121: "<u1", 5123: "<u2", 5125: "<u4"}.get(idx["componentType"])
+    if dtype is None:
+        raise ValueError(f"unsupported index componentType {idx['componentType']}")
+    start = view.get("byteOffset", 0) + idx.get("byteOffset", 0)
+    tris = np.frombuffer(buf, dtype, idx["count"], start).reshape(-1, 3)
     top = tris[np.isclose(pos[tris, 1], .018, atol=1e-6).all(axis=1)]
     assert len(top) > 50
     tilt = np.degrees(np.arccos(norms[top, 1].clip(-1, 1)))
@@ -91,7 +98,7 @@ class Meter:
         def tokens(item):
             return len(self.encoder.encode(json.dumps(item, sort_keys=True, separators=(",", ":"))))
         if method == "tools/list":
-            self.schemas += tokens(result["tools"])
+            self.schemas += tokens(result.get("tools", []))
         if method == "tools/call":
             self.calls += 1
             self.payload += tokens(params) + tokens(result)
