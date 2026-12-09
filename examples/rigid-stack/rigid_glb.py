@@ -9,11 +9,19 @@ import struct
 
 def read_glb(path):
     data = path.read_bytes()
-    magic, version, total, size, kind = struct.unpack_from("<4sIII4s", data)
+    try:
+        magic, version, total, size, kind = struct.unpack_from("<4sIII4s", data)
+    except struct.error as e:
+        # struct.error is not a ValueError, so a truncated file escaped callers
+        # that only handle ValueError.
+        raise ValueError(f"truncated GLB header in {path}: {e}") from e
     if (magic, version, total, kind) != (b"glTF", 2, len(data), b"JSON"):
         raise ValueError(f"invalid GLB header in {path}")
-    doc = json.loads(data[20:20 + size])
-    bin_size, kind = struct.unpack_from("<I4s", data, 20 + size)
+    try:
+        doc = json.loads(data[20:20 + size])
+        bin_size, kind = struct.unpack_from("<I4s", data, 20 + size)
+    except (struct.error, ValueError) as e:
+        raise ValueError(f"unreadable GLB JSON chunk in {path}: {e}") from e
     binary = data[28 + size:]
     if kind != b"BIN\0" or len(binary) != bin_size:
         raise ValueError(f"invalid GLB binary chunk in {path}")
@@ -37,11 +45,31 @@ def samples(doc, binary, index):
     row = struct.Struct("<" + "f" * {"SCALAR": 1, "VEC3": 3, "VEC4": 4}[acc["type"]])
     view = doc["bufferViews"][acc["bufferView"]]
     start = view.get("byteOffset", 0) + acc.get("byteOffset", 0)
-    return [row.unpack_from(binary, start + i * view.get("byteStride", row.size))
-            for i in range(acc["count"])]
+    stride = view.get("byteStride", row.size)
+    try:
+        return [row.unpack_from(binary, start + i * stride)
+                for i in range(acc["count"])]
+    except struct.error as e:
+        # An accessor whose byte range runs past the buffer raised struct.error
+        # rather than the ValueError this module promises.
+        raise ValueError(
+            f"accessor {index} ({acc['type']} x{acc['count']}) runs past the binary chunk: {e}"
+        ) from e
 
 
 def bind_clip(visual, motion, output):
+    try:
+        return _bind_clip(visual, motion, output)
+    except ValueError:
+        raise
+    except (KeyError, IndexError, TypeError) as e:
+        # A node without a name, an empty scenes list, an out-of-range channel
+        # target or sampler index, or a non-object occlusionTexture surfaced as
+        # a bare KeyError / IndexError / TypeError.
+        raise ValueError(f"malformed rig or visual GLB: {e}") from e
+
+
+def _bind_clip(visual, motion, output):
     doc, source = read_glb(visual)
     rig, keys = read_glb(motion)
     if rig.get("skins") or len(rig.get("animations", [])) != 1:

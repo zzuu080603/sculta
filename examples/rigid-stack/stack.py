@@ -56,8 +56,13 @@ class Client:
         self.seq += 1
         self.send({"jsonrpc": "2.0", "id": self.seq, "method": method, "params": params})
         while line := self.p.stdout.readline():
-            response = json.loads(line)
-            if response.get("id") != self.seq:
+            try:
+                response = json.loads(line)
+            except json.JSONDecodeError:
+                # A child that logs to stdout used to abort the whole request
+                # with a JSONDecodeError instead of skipping the stray line.
+                continue
+            if not isinstance(response, dict) or response.get("id") != self.seq:
                 continue
             if "error" in response:
                 raise ValueError(str(response["error"]))
@@ -65,11 +70,19 @@ class Client:
             if self.observe:
                 self.observe(method, params, result)
             return result
-        raise ValueError(f"{self.command[0]} closed its MCP connection")
+        raise ValueError(
+            f"{Path(self.command[0]).name} closed its MCP connection "
+            f"before answering {method!r} (request id {self.seq})"
+        )
 
     def call(self, name, /, **arguments):
         result = self.request("tools/call", {"name": name, "arguments": arguments})
-        body = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        blocks = result.get("content") or []
+        body = "\n".join(
+            b.get("text", "")
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
         if result.get("isError"):
             raise ValueError(f"{Path(self.command[0]).name}: {body}")
         return body
@@ -128,6 +141,19 @@ def validate_baked_material(doc, binary, material, multimaterial):
 
 def validate_animated_asset(cad_path, animated_path):
     """Verify the delivery contract against the source assembly before committing its revision."""
+    try:
+        _validate_animated_asset(cad_path, animated_path)
+    except ConditioningError:
+        raise
+    except (KeyError, IndexError, TypeError, OSError, ValueError) as e:
+        # A missing node name, an empty scenes list, a root node without a
+        # mesh, or an out-of-range material index used to surface as a bare
+        # KeyError / IndexError, which reads as a gateway bug rather than a
+        # broken conditioned asset. Report it as the contract violation it is.
+        raise ConditioningError(f"malformed conditioned asset: {e}") from e
+
+
+def _validate_animated_asset(cad_path, animated_path):
     cad, _ = read_glb(cad_path)
     doc, binary = read_glb(animated_path)
     source_parts = {node["name"] for node in cad["nodes"] if "mesh" in node}
@@ -257,7 +283,9 @@ class Stack:
             built.append("jolteon")
         except Exception:
             self.loaded = None
-            shutil.rmtree(folder)
+            # ignore_errors so a cleanup failure cannot replace the exception
+            # that actually explains why the run failed.
+            shutil.rmtree(folder, ignore_errors=True)
             raise
         self.config, self.files, self.logs = config, files, logs
         self.revision, self.clip = new, clip
@@ -284,6 +312,8 @@ def serve(stack):
 
 def serve_tools(tools, actions):
     for line in sys.stdin:
+        if not line.strip():
+            continue
         body = {"jsonrpc": "2.0", "id": None}
         try:
             msg = json.loads(line)
@@ -304,8 +334,15 @@ def serve_tools(tools, actions):
                     action = actions[params["name"]]
                     value = action(**params.get("arguments", {}))
                     result = {"content": [{"type": "text", "text": json.dumps(value, separators=(",", ":"))}]}
-                except (KeyError, ValueError, TypeError, OSError) as e:
-                    result = {"content": [{"type": "text", "text": str(e)}], "isError": True}
+                except Exception as e:
+                    # Only (KeyError, ValueError, TypeError, OSError) was caught.
+                    # Anything else -- a RuntimeError from a child engine, an
+                    # AttributeError on an unexpected payload, a ZeroDivisionError
+                    # in a metric -- escaped both handlers and killed this
+                    # process, so every later request on the connection failed
+                    # with a closed pipe instead of an isError result.
+                    result = {"content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}],
+                              "isError": True}
             else:
                 raise LookupError(method)
             body["result"] = result
